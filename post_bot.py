@@ -46,11 +46,22 @@ def send(text, author, image):
     full = f"{text}\n\n— {author}" if author else text
     api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
     if image:
-        r = requests.post(api + "sendPhoto", data={
-            "chat_id": CHANNEL_ID,
-            "photo": image,
-            "caption": full[:1024],
-        }, timeout=30)
+        if image.startswith("http://") or image.startswith("https://"):
+            # ссылка на картинку в интернете
+            r = requests.post(api + "sendPhoto", data={
+                "chat_id": CHANNEL_ID,
+                "photo": image,
+                "caption": full[:1024],
+            }, timeout=30)
+        else:
+            # путь к файлу внутри репозитория (например, images/photo.jpg)
+            if not os.path.exists(image):
+                raise RuntimeError(f"Файл не найден в репозитории: {image}")
+            with open(image, "rb") as fh:
+                r = requests.post(api + "sendPhoto", data={
+                    "chat_id": CHANNEL_ID,
+                    "caption": full[:1024],
+                }, files={"photo": fh}, timeout=60)
     else:
         r = requests.post(api + "sendMessage", data={
             "chat_id": CHANNEL_ID,
