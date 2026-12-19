@@ -5,58 +5,36 @@
 # Если в строке есть ссылка на изображение - пост уходит как фото с подписью,
 # иначе как обычный текстовый пост.
 
-import json
-import os
-import random
-import sys
-import time
-import urllib.parse
+import os, json, csv, time, random, subprocess
 from datetime import datetime, timezone, timedelta
 
 import requests
 
 MSK = timezone(timedelta(hours=3))
-TOKEN = os.environ.get("BOT_TOKEN", "")
-CHANNEL = os.environ.get("CHANNEL_ID", "")
-API = "https://api.telegram.org/bot{}/{}".format(TOKEN, "{}")
-MIN_PAUSE = 15 * 60  # минимальная пауза между постами, сек
-POSTS_PER_HOUR = 3
-
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
 STATE_FILE = "state.json"
 QUOTES_FILE = "quotes.csv"
+MIN_PAUSE = 15 * 60  # минимальная пауза между постами, сек
 
 
 def load_quotes():
     rows = []
-    with open(QUOTES_FILE, "r", encoding="utf-8") as f:
-        raw = [ln.rstrip("\n").rstrip("\r") for ln in f if ln.strip()]
-    # пропускаем строку заголовка, если она есть
-    if raw and (";" in raw[0] or "," in raw[0]):
-        head = raw[0].lower()
-        if "текст" in head or "text" in head or "quote" in head:
-            raw = raw[1:]
-    for ln in raw:
-        # разделитель: точка с запятой; если её нет - запятая
-        if ";" in ln:
-            parts = ln.split(";", 1)
-        else:
-            parts = ln.split(",", 1)
-        text = parts[0].strip()
-        url = parts[1].strip() if len(parts) > 1 else ""
-        if text:
-            rows.append((text, url))
+    with open(QUOTES_FILE, encoding="utf-8-sig") as f:
+        for row in csv.reader(f, delimiter=";"):
+            row = [c.strip() for c in row]
+            if not row or not row[0]:
+                continue
+            text = row[0]
+            author = row[1] if len(row) > 1 and row[1] else ""
+            image = row[2] if len(row) > 2 and row[2] else ""
+            rows.append((text, author, image))
     return rows
 
 
 def load_state():
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {"idx": 0, "day": "", "sched": [], "len": 0,
-            "done": 0, "last_sent": 0, "last_min": -1}
+    with open(STATE_FILE, encoding="utf-8") as f:
+        return json.load(f)
 
 
 def save_state(st):
@@ -64,94 +42,91 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False)
 
 
-def git_commit():
-    os.system("git add state.json")
-    os.system('git -c user.name="quotes-bot" '
-              '-c user.email="quotes-bot@users.noreply.github.com" '
-              'commit -m "update state" -q')
-    os.system("git push -q")
-
-
-def gen_schedule(now):
-    """3 случайные различные минуты в текущем часе."""
-    return sorted(random.sample(range(60), POSTS_PER_HOUR))
-
-
-def send_message(text, image_url):
-    """Отправка: с фото (если есть ссылка) или текстом."""
-    if image_url:
-        r = requests.post(API.format("sendPhoto"), data={
-            "chat_id": CHANNEL,
-            "photo": image_url,
-            "caption": text,
+def send(text, author, image):
+    full = f"{text}\n\n— {author}" if author else text
+    api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
+    if image:
+        r = requests.post(api + "sendPhoto", data={
+            "chat_id": CHANNEL_ID,
+            "photo": image,
+            "caption": full[:1024],
         }, timeout=30)
     else:
-        r = requests.post(API.format("sendMessage"), data={
-            "chat_id": CHANNEL,
-            "text": text,
+        r = requests.post(api + "sendMessage", data={
+            "chat_id": CHANNEL_ID,
+            "text": full,
         }, timeout=30)
-    ok = r.status_code == 200
-    if not ok:
-        print("Telegram error {}: {}".format(r.status_code, r.text[:200]))
-    return ok
+    if r.status_code != 200 or not r.json().get("ok"):
+        raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
+
+
+def commit_state():
+    subprocess.run(["git", "add", STATE_FILE], check=True)
+    subprocess.run(["git", "commit", "-m", "update state"], check=False)
+    subprocess.run(["git", "push"], check=False)
 
 
 def main():
     quotes = load_quotes()
-    n = len(quotes)
+    if not quotes:
+        print("quotes.csv пуст")
+        return
+
     now = datetime.now(MSK)
     today = now.strftime("%Y-%m-%d")
-
     st = load_state()
 
-    # новый день или список изменился по длине -> сброс расписания дня
-    if st.get("day") != today or st.get("len") != n or not st.get("sched"):
+    # новый день или сбой расписания — планируем 3 случайные минуты этого часа
+    if st.get("day") != today or len(st.get("sched", [])) != 3:
         st["day"] = today
-        st["len"] = n
-        st["sched"] = gen_schedule(now)
+        st["sched"] = sorted(random.sample(range(0, 56, 5), 3))
         st["done"] = 0
-        # idx не сбрасываем - продолжаем идти по списку
-        if st.get("idx", 0) >= n:
-            st["idx"] = 0
-        save_state(st)
-        git_commit()
-        print("Новый день (или новый список): расписание", st["sched"])
+    st["len"] = len(quotes)
 
-    sched = st.get("sched", [])
+    idx = st.get("idx", 0)
+    if idx >= len(quotes):
+        idx = 0
+
+    sched = st["sched"]
+    done = st.get("done", 0)
     minute = now.hour * 60 + now.minute
 
-    # какие слоты наступили (с учётом опозданий cron)
-    due = [m for m in sched if now.minute >= m]
-    if not due:
-        nxt = min(m for m in sched if m > now.minute)
-        print("Ещё рано: пост в {:02d}:{:02d}".format(now.hour, nxt))
-        return
-
-    slot = due[0]
-    # страховка: не чаще, чем раз в MIN_PAUSE
-    last = st.get("last_sent", 0)
-    if last and now.timestamp() - last < MIN_PAUSE:
-        print("Пауза после прошлого поста: пропускаю слот {}".format(slot))
-        return
-
-    idx = st.get("idx", 0) % n
-    text, image_url = quotes[idx]
-    # подпись к фото ограничена 1024 символами
-    caption = text if len(text) <= 1024 else text[:1021] + "..."
-
-    ok = send_message(caption, image_url)
-    if ok:
-        st["idx"] = (idx + 1) % n
-        st["last_sent"] = int(now.timestamp())
-        st["last_min"] = slot
-        st["done"] = st.get("done", 0) + 1
+    if done >= len(sched):
+        print(f"Час отработан: {done} постов. Минуты следующего часа: {sched}")
         save_state(st)
-        git_commit()
-        kind = "с фото" if image_url else ""
-        print("Отправлено{}: {}".format(" (фото)" if image_url else "",
-                                        text[:60]))
-    else:
-        print("Не удалось отправить - повтор на следующей проверке")
+        commit_state()
+        return
+
+    target = sched[done]  # минута в пределах часа
+    target_abs = now.hour * 60 + target
+
+    if minute < target_abs:
+        print(f"Ещё рано: пост в {target:02d}-й минуте часа (сейчас {now.strftime('%H:%M')})")
+        save_state(st)
+        commit_state()
+        return
+
+    last = st.get("last_sent", 0)
+    if last and time.time() - last < MIN_PAUSE:
+        print(f"Пауза: прошлый пост менее 15 минут назад, ждём {target:02d}-й минуты")
+        save_state(st)
+        commit_state()
+        return
+
+    text, author, image = quotes[idx]
+    try:
+        send(text, author, image)
+    except Exception as e:
+        print(f"Ошибка отправки: {e} — повтор на следующей проверке")
+        return
+
+    print(f"Отправлено: {text[:60]}{'…' if len(text) > 60 else ''}")
+    st["idx"] = (idx + 1) % len(quotes)
+    st["done"] = done + 1
+    st["last_sent"] = round(time.time(), 3)
+    st["last_min"] = target
+    save_state(st)
+    commit_state()
 
 
 if __name__ == "__main__":
