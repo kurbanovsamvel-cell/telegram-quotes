@@ -2,7 +2,7 @@ name: Post quote to channel
 
 on:
   schedule:
-    - cron: "3 * * * *"   # старт раз в час; внутри — цикл проверок каждые 5 минут
+    - cron: "3 * * * *"  # старт раз в час; внутри — цикл проверок каждые 5 минут
   workflow_dispatch:
 
 permissions:
@@ -34,7 +34,7 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
         run: |
           for i in $(seq 1 12); do
-            echo "--- проверка $i/12, время $(date -u +%H:%M:%S) UTC ---"
+            echo "--- проверка $i/12, время $(TZ=Europe/Moscow date +%H:%M:%S) МСК ---"
             python post_bot.py || echo "ошибка итерации, продолжаем цикл"
             sleep 300
           done
