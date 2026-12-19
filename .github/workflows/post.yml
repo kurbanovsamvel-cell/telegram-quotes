@@ -1,29 +1,38 @@
 name: Post quote to channel
-
 on:
   schedule:
-    - cron: "*/20 * * * *"   # каждые 20 минут
-  workflow_dispatch:          # кнопка запуска вручную
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   post:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Post
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Configure git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Post to channel
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-        run: |
-          pip install requests
-          python post_bot.py
+        run: python post_bot.py
 
-      - name: Commit offset
+      - name: Commit state
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add offset.txt
-          git diff --staged --quiet || git commit -m "chore: update offset [skip ci]"
+          git add state.json
+          git diff --cached --quiet || git commit -m "update state"
           git push
