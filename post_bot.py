@@ -1,81 +1,83 @@
-import csv, json, os, random
-import requests
+# -*- coding: utf-8 -*-
+"""Публикует следующую цитату из quotes.csv в Telegram-канал.
+Запускается по расписанию GitHub Actions — один пост за один запуск.
+Порядок цитат перемешивается раз в сутки (по Москве), состояние — в state.json.
+"""
+import csv
+import json
+import os
+import random
+import sys
 from datetime import datetime, timezone, timedelta
+from urllib import request, parse
 
 TOKEN = os.environ["BOT_TOKEN"]
 CHANNEL = os.environ["CHANNEL_ID"]
+
 MSK = timezone(timedelta(hours=3))
+STATE_FILE = "state.json"
+QUOTES_FILE = "quotes.csv"
 
-def send(photo, text):
-    if photo:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendPhoto",
-            data={"chat_id": CHANNEL, "caption": text[:1024]},
-            timeout=30,
-        )
-    else:
-        r = requests.post(
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-            data={"chat_id": CHANNEL, "text": text[:4096]},
-            timeout=30,
-        )
-    data = r.json()
-    if not data.get("ok"):
-        raise RuntimeError(f"Telegram API error: {data}")
 
-def main():
-    now = datetime.now(MSK)
-    day = now.strftime("%Y-%m-%d")
-    hour = now.hour
-    slot = now.minute // 5
-
-    with open("quotes.csv", encoding="utf-8-sig") as f:
+def load_quotes():
+    with open(QUOTES_FILE, encoding="utf-8") as f:
         rows = [r for r in csv.reader(f) if r and r[0].strip()]
-    if rows and rows[0][0].strip().lower() in ("цитата", "quote"):
-        rows = rows[1:]
-    if not rows:
-        print("База пустая — нечего публиковать")
-        return
+    return [(r[0].strip(), (r[1].strip() if len(r) > 1 else ""),
+             (r[2].strip() if len(r) > 2 else "")) for r in rows]
 
-    state = {"date": day, "order": None, "pos": 0, "hours": {}}
-    if os.path.exists("state.json"):
+
+def load_state(n):
+    if os.path.exists(STATE_FILE):
         try:
-            with open("state.json", encoding="utf-8") as f:
-                saved = json.load(f)
-            if saved.get("date") == day:
-                state = saved
+            with open(STATE_FILE, encoding="utf-8") as f:
+                s = json.load(f)
+            if s.get("day") == datetime.now(MSK).strftime("%Y-%m-%d") and s.get("order") and len(s["order"]) == n and s.get("pos", 0) < n:
+                return s
         except Exception:
             pass
+    order = list(range(n))
+    random.shuffle(order)
+    return {"day": datetime.now(MSK).strftime("%Y-%m-%d"), "order": order, "pos": 0}
 
-    # Новый день или сменилась длина базы — перемешиваем заново
-    if (state.get("order") is None
-            or not isinstance(state.get("order"), list)
-            or len(state["order"]) != len(rows)):
-        order = list(range(len(rows)))
-        random.shuffle(order)
-        state["order"] = order
+
+def save_state(s):
+    with open(STATE_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f, ensure_ascii=False)
+
+
+def tg(method, **params):
+    data = parse.urlencode(params).encode()
+    req = request.Request(
+        "https://api.telegram.org/bot%s/%s" % (TOKEN, method), data=data)
+    with request.urlopen(req, timeout=30) as r:
+        body = json.loads(r.read().decode())
+    if not body.get("ok"):
+        raise RuntimeError("Telegram API error: %s" % body)
+    return body["result"]
+
+
+def main():
+    quotes = load_quotes()
+    if not quotes:
+        print("quotes.csv пуст — постить нечего")
+        return
+    state = load_state(len(quotes))
+    text, author, image = quotes[state["order"][state["pos"]]]
+    caption = text if not author else "%s
+
+— %s" % (text, author)
+    if image:
+        tg("sendPhoto", chat_id=CHANNEL, photo=image, caption=caption)
+    else:
+        tg("sendMessage", chat_id=CHANNEL, text=caption)
+    state["pos"] += 1
+    if state["pos"] >= len(quotes):
+        # база пройдена целиком — завтра начнётся новый перемешанный круг
         state["pos"] = 0
-        state["hours"] = {}
+        state["day"] = ""
+    save_state(state)
+    print("Опубликован пост №%d из %d" % (state["pos"], len(quotes)))
 
-    # Для каждого часа случайно выбираем 7 слотов из 12 (проверки раз в 5 минут)
-    if str(hour) not in state["hours"]:
-        state["hours"][str(hour)] = random.sample(range(12), 7)
-
-    slots = state["hours"][str(hour)]
-    if slot in slots:
-        idx = state["pos"] % len(rows)
-        q = rows[state["order"][idx]]
-        text = f"«{q[0].strip()}»"
-        if len(q) > 1 and q[1].strip():
-            text += f"\n\n— {q[1].strip()}"
-        photo = q[2].strip() if len(q) > 2 and q[2].strip() else None
-        send(photo, text)
-        state["pos"] += 1
-        slots.remove(slot)
-        print("Опубликовано:", text[:60].replace("\n", " "))
-
-    with open("state.json", "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False)
 
 if __name__ == "__main__":
     main()
