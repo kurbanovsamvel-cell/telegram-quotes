@@ -1,9 +1,9 @@
 name: Post quote to channel
 
 on:
-  workflow_dispatch:
   schedule:
-    - cron: "*/5 * * * *"   # проверка каждые 5 минут
+    - cron: "3 * * * *"   # старт раз в час; внутри — цикл проверок каждые 5 минут
+  workflow_dispatch:
 
 permissions:
   contents: write
@@ -11,6 +11,7 @@ permissions:
 jobs:
   post:
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,12 +23,18 @@ jobs:
 
       - run: pip install requests
 
-      - run: |
+      - name: Git config
+        run: |
           git config user.name "quotes-bot"
           git config user.email "quotes-bot@users.noreply.github.com"
 
-      - name: Run bot
+      - name: Run bot (hourly loop)
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-        run: python post_bot.py
+        run: |
+          for i in $(seq 1 12); do
+            echo "--- проверка $i/12, время $(date -u +%H:%M:%S) UTC ---"
+            python post_bot.py || echo "ошибка итерации, продолжаем цикл"
+            sleep 300
+          done
