@@ -18,6 +18,18 @@ QUOTES_FILE = "quotes.csv"
 MIN_PAUSE = 15 * 60  # минимальная пауза между постами, сек
 
 
+def plan_hour():
+    """Случайное число постов в час (1-3) и случайные минуты с паузой >= 15 мин."""
+    n = random.choice([1, 2, 3])
+    mins = [random.randint(0, 40)]
+    while len(mins) < n:
+        nxt = mins[-1] + random.randint(15, 25)
+        if nxt > 55:
+            break
+        mins.append(nxt)
+    return sorted(mins)
+
+
 def load_quotes():
     rows = []
     with open(QUOTES_FILE, encoding="utf-8-sig") as f:
@@ -42,27 +54,6 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False)
 
 
-def git(*args, **kw):
-    return subprocess.run(["git", *args], capture_output=True, text=True, **kw)
-
-
-def commit_state():
-    # подтягиваем чужие правки, чтобы не столкнуться с push
-    git("pull", "--rebase")
-    git("add", STATE_FILE)
-    git("commit", "-m", "update state")
-    p = git("push")
-    if p.returncode != 0:
-        # повторная попытка: забрать свежие изменения и запушить ещё раз
-        git("pull", "--rebase")
-        p2 = git("push")
-        if p2.returncode != 0:
-            # конфликт состояния — берём версию с GitHub, посты не страдают
-            git("rebase", "--abort")
-            git("reset", "--hard", "origin/main")
-            print("Состояние не запушено (конфликт) — возьму свежее с GitHub на следующей проверке")
-
-
 def send(text, author, image):
     full = f"{text}\n\n— {author}" if author else text
     api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
@@ -74,11 +65,7 @@ def send(text, author, image):
                 "caption": full[:1024],
             }, timeout=30)
         else:
-            # файл лежит в репозитории (images/...)
-            path = os.path.normpath(image)
-            if not os.path.isfile(path):
-                raise RuntimeError(f"Файл не найден в репозитории: {image}")
-            with open(path, "rb") as fh:
+            with open(image, "rb") as fh:
                 r = requests.post(api + "sendPhoto", data={
                     "chat_id": CHANNEL_ID,
                     "caption": full[:1024],
@@ -92,6 +79,22 @@ def send(text, author, image):
         raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
 
 
+def commit_state():
+    for attempt in range(3):
+        subprocess.run(["git", "add", STATE_FILE], check=True)
+        r = subprocess.run(["git", "commit", "-m", "update state"],
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            return  # нечего коммитить — состояние не менялось
+        p = subprocess.run(["git", "pull", "--rebase"], capture_output=True, text=True)
+        p2 = subprocess.run(["git", "push"], capture_output=True, text=True)
+        if p2.returncode == 0:
+            return
+        print("push не прошёл, повторяю...")
+        time.sleep(2)
+    print("Не удалось запушить состояние — пост уже отправлен, состояние потеряется")
+
+
 def main():
     quotes = load_quotes()
     if not quotes:
@@ -102,10 +105,12 @@ def main():
     today = now.strftime("%Y-%m-%d")
     st = load_state()
 
-    # новый день или сбой расписания — планируем 3 случайные минуты этого часа
-    if st.get("day") != today or len(st.get("sched", [])) != 3:
+    # новый день (или старый формат состояния) — планируем случайное число
+    # постов в час и случайные минуты этого часа
+    if st.get("day") != today or st.get("sched_ver") != 2 or not (1 <= len(st.get("sched", [])) <= 3):
         st["day"] = today
-        st["sched"] = sorted(random.sample(range(0, 56, 5), 3))
+        st["sched_ver"] = 2
+        st["sched"] = plan_hour()
         st["done"] = 0
     st["len"] = len(quotes)
 
@@ -118,7 +123,7 @@ def main():
     minute = now.hour * 60 + now.minute
 
     if done >= len(sched):
-        print(f"Час отработан: {done} постов. Минуты следующего часа: {sched}")
+        print(f"Час отработан: {done} пост(ов). Минуты следующего часа: {sched}")
         save_state(st)
         commit_state()
         return
@@ -146,7 +151,8 @@ def main():
         print(f"Ошибка отправки: {e} — повтор на следующей проверке")
         return
 
-    print(f"Отправлено: {text[:60]}{'…' if len(text) > 60 else ''}")
+    print(f"Отправлено ({done + 1}/{len(sched)} за этот час): "
+          f"{text[:60]}{'…' if len(text) > 60 else ''}")
     st["idx"] = (idx + 1) % len(quotes)
     st["done"] = done + 1
     st["last_sent"] = round(time.time(), 3)
