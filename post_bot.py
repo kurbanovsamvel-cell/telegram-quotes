@@ -5,163 +5,298 @@
 # Если в строке есть ссылка на изображение - пост уходит как фото с подписью,
 # иначе как обычный текстовый пост.
 
-import os, json, csv, time, random, subprocess
-from datetime import datetime, timezone, timedelta
+# -*- coding: utf-8 -*-
+"""
+Постинг цитат в Telegram-канал из GitHub Actions.
+
+quotes.csv:  текст;автор;путь_или_ссылка_к_фото
+             (все столбцы, кроме первого, могут быть пустыми)
+
+state.json:  idx      - какая строка списка следующая
+             day      - текущий день (UTC), для суточного плана
+             plan     - {час: [минуты]} - случайный план 1-3 поста в час
+             done     - список уже отправленных "час:минута" за сегодня
+             last_post- время последнего поста (epoch, сек)
+
+Важно: state.json коммитится ТОЛЬКО когда он реально изменился.
+Проверки без новых постов не создают коммитов.
+"""
+import json
+import os
+import random
+import subprocess
+import sys
+import time
 
 import requests
 
-MSK = timezone(timedelta(hours=3))
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
-CHANNEL_ID = os.environ.get("CHANNEL_ID", "")
-STATE_FILE = "state.json"
-QUOTES_FILE = "quotes.csv"
-MIN_PAUSE = 15 * 60  # минимальная пауза между постами, сек
+CHAT_ID = os.environ.get("CHAT_ID", "")
 
+QUOTES_FILE = "quotes.csv"
+STATE_FILE = "state.json"
+
+CHECKS = 12          # проверок за цикл
+CHECK_EVERY = 300    # 5 минут между проверками
+MIN_GAP = 15         # минимальная пауза между постами, минут
+BRANCH = "main"
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+# ------------------------- quotes.csv -------------------------
 
 def load_quotes():
     rows = []
-    with open(QUOTES_FILE, encoding="utf-8-sig") as f:
-        for row in csv.reader(f, delimiter=";"):
-            row = [c.strip() for c in row]
-            if not any(row):
-                continue
-            text = row[0] if len(row) > 0 else ""
-            author = row[1] if len(row) > 1 and row[1] else ""
-            image = row[2] if len(row) > 2 and row[2] else ""
-            rows.append((text, author, image))
+    try:
+        with open(QUOTES_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                parts = line.split(";")
+                text = parts[0].strip() if len(parts) > 0 else ""
+                author = parts[1].strip() if len(parts) > 1 else ""
+                img = parts[2].strip() if len(parts) > 2 else ""
+                if not text and not img:
+                    continue  # полностью пустая строка
+                rows.append((text, author, img))
+    except FileNotFoundError:
+        log(f"Нет файла {QUOTES_FILE}")
     return rows
 
 
+# ------------------------- state.json -------------------------
+
 def load_state():
-    with open(STATE_FILE, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and "idx" in data:
+            data.setdefault("plan", {})
+            data.setdefault("done", [])
+            data.setdefault("last_post", 0)
+            return data
+    except Exception:
+        pass
+    return None
 
 
-def save_state(st):
+def save_state_file(state):
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(st, f, ensure_ascii=False)
+        json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def send(text, author, image):
-    full = f"{text}\n\n— {author}" if author else text
-    api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
-    if image:
-        if image.lower().startswith("http"):
-            payload = {"chat_id": CHANNEL_ID, "photo": image}
-        else:
-            if not os.path.exists(image):
-                raise RuntimeError(f"Файл не найден в репозитории: {image}")
-            with open(image, "rb") as fh:
-                payload = {"chat_id": CHANNEL_ID}
-                files = {"photo": fh}
-                r = requests.post(api + "sendPhoto", data=payload, files=files, timeout=120)
-                if r.status_code != 200 or not r.json().get("ok"):
-                    raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
-                return
-        if full:
-            payload["caption"] = full[:1024]
-        r = requests.post(api + "sendPhoto", data=payload, timeout=60)
+def state_signature(state):
+    return json.dumps(state, sort_keys=True, ensure_ascii=False)
+
+
+# ------------------------- план часа -------------------------
+
+def plan_hour(count):
+    """Случайные минуты часа: пауза между постами >= MIN_GAP.
+    Если пост один - в первой половине часа."""
+    while True:
+        mins = sorted(random.sample(range(60), count))
+        gaps_ok = all(b - a >= MIN_GAP for a, b in zip(mins, mins[1:]))
+        first_ok = count != 1 or mins[0] <= 29
+        if gaps_ok and first_ok:
+            return mins
+
+
+def daily_plan():
+    return {str(h): plan_hour(random.randint(1, 3)) for h in range(24)}
+
+
+# ------------------------- git -------------------------
+
+def git_pull():
+    r = subprocess.run(
+        ["git", "pull", "--rebase", "--autostash"],
+        capture_output=True, text=True,
+    )
+    out = (r.stdout + r.stderr).strip()
+    for line in out.splitlines():
+        if line.strip():
+            log(line)
+
+
+def git_commit_push(message):
+    subprocess.run(["git", "add", STATE_FILE], capture_output=True, text=True)
+    if subprocess.run(
+        ["git", "diff", "--cached", "--quiet"], capture_output=True
+    ).returncode == 0:
+        return  # нечего коммитить
+    r = subprocess.run(
+        ["git", "commit", "-m", message], capture_output=True, text=True
+    )
+    for line in ((r.stdout or "") + (r.stderr or "")).splitlines():
+        if line.strip():
+            log(line)
+    r = subprocess.run(
+        ["git", "push", "origin", BRANCH], capture_output=True, text=True
+    )
+    for line in ((r.stdout or "") + (r.stderr or "")).splitlines():
+        if line.strip():
+            log(line)
+
+
+# ------------------------- Telegram -------------------------
+
+def tg(method, data=None, files=None):
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    try:
+        return requests.post(url, data=data or {}, files=files, timeout=120)
+    except Exception as e:
+        log(f"Ошибка сети: {e}")
+        return None
+
+
+def send_post(text, author, img):
+    caption = ""
+    if text and author:
+        caption = f"{text}\n\n— {author}"
+    elif author:
+        caption = f"— {author}"
     else:
-        if not full:
-            raise RuntimeError("Пустая строка: нет ни текста, ни картинки")
-        r = requests.post(api + "sendMessage", data={
-            "chat_id": CHANNEL_ID,
-            "text": full,
-        }, timeout=30)
-    if r.status_code != 200 or not r.json().get("ok"):
-        raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
+        caption = text
+
+    if img:
+        if img.startswith("http"):
+            data = {"chat_id": CHAT_ID}
+            if caption:
+                data["caption"] = caption
+            r = tg("sendPhoto", data=data)
+        else:
+            if not os.path.exists(img):
+                log(f"Файл не найден в репозитории: {img}")
+                return False
+            data = {"chat_id": CHAT_ID}
+            if caption:
+                data["caption"] = caption
+            with open(img, "rb") as fh:
+                r = tg("sendPhoto", data=data, files={"photo": fh})
+    else:
+        r = tg("sendMessage", data={"chat_id": CHAT_ID, "text": caption})
+
+    if r is not None and r.ok:
+        try:
+            if r.json().get("ok"):
+                return True
+        except Exception:
+            return False
+    body = r.text[:200] if r is not None else ""
+    log(f"Ошибка Telegram: {body}")
+    return False
 
 
-def commit_state():
-    # автосташ: прячем несохранённые правки, обновляемся, возвращаем их
-    subprocess.run(["git", "pull", "--rebase", "--autostash"], check=False)
-    subprocess.run(["git", "add", STATE_FILE], check=True)
-    subprocess.run(["git", "commit", "-m", "update state"], check=False)
-    subprocess.run(["git", "push"], check=False)
-
+# ------------------------- основной цикл -------------------------
 
 def main():
+    if not BOT_TOKEN or not CHAT_ID:
+        log("Нет BOT_TOKEN или CHAT_ID — проверьте секреты")
+        sys.exit(1)
+
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+
+    state = load_state()
+    if state is None:
+        state = {"idx": 0, "day": day, "plan": {}, "done": [], "last_post": 0}
+
+    if state.get("day") != day or not state.get("plan"):
+        state["day"] = day
+        state["plan"] = daily_plan()
+        state["done"] = []
+        save_state_file(state)
+        log(f"Новый день {day}: план на сутки готов")
+        git_commit_push("update state")
+
+    pushed = state_signature(state)  # что уже лежит на GitHub
+
     quotes = load_quotes()
-    if not quotes:
-        print("quotes.csv пуст")
-        return
+    log(f"Загружено цитат: {len(quotes)}, следующая строка: {state['idx']}")
 
-    now = datetime.now(MSK)
-    today = now.strftime("%Y-%m-%d")
-    st = load_state()
+    cur_hour = None
+    sent_this_hour = 0
 
-    if st.get("day") != today or not isinstance(st.get("sched"), list):
-        st["day"] = today
-        st["sched"] = []
-        st["done"] = 0
-    st["len"] = len(quotes)
+    for i in range(1, CHECKS + 1):
+        now = datetime.now(timezone.utc)
+        log(f"--- проверка {i}/{CHECKS}, время {now:%H:%M:%S} UTC ---")
 
-    if not st["sched"]:
-        # новый час: случайное число постов 1-3 и случайные минуты с паузой >= 15 мин
-        count = random.randint(1, 3)
-        if count == 1:
-            mins = [random.randint(0, 25)]
-        elif count == 2:
-            a = random.randint(0, 30)
-            b = random.randint(a + 15, 45)
-            mins = [a, b]
+        git_pull()
+
+        remote = load_state()
+        if remote is not None:
+            state = remote
+            pushed = state_signature(state)  # свежее состояние уже на диске
+
+        quotes = load_quotes()
+
+        today = now.strftime("%Y-%m-%d")
+        if state.get("day") != today:
+            state["day"] = today
+            state["plan"] = daily_plan()
+            state["done"] = []
+            log(f"Новый день {today}: план на сутки готов")
+
+        hour = now.hour
+        if str(hour) not in state["plan"]:
+            state["plan"][str(hour)] = plan_hour(random.randint(1, 3))
+
+        if cur_hour is None:
+            cur_hour = hour
+            log(f"Новый час: план минут {state['plan'][str(hour)]}")
+        elif hour != cur_hour:
+            log(
+                f"Час отработан: {sent_this_hour} пост(ов). "
+                f"Минуты следующего часа: {state['plan'][str(hour)]}"
+            )
+            cur_hour = hour
+            sent_this_hour = 0
+
+        cur = hour * 60 + now.minute
+        planned = state["plan"].get(str(hour), [])
+        due = [
+            m for m in planned
+            if hour * 60 + m <= cur and f"{hour}:{m}" not in state["done"]
+        ]
+
+        if not due:
+            upcoming = [m for m in planned if hour * 60 + m > cur]
+            if upcoming:
+                log(f"Ещё рано: пост в {upcoming[0]}-й минуте часа (сейчас {now:%H:%M})")
         else:
-            a = random.randint(0, 15)
-            b = random.randint(a + 15, 40)
-            c = random.randint(b + 15, 55)
-            mins = [a, b, c]
-        st["sched"] = sorted(mins)
-        st["done"] = 0
-        print(f"Новый час: план минут {st['sched']} ({count} пост(ов))")
+            m = due[0]
+            if time.time() - state.get("last_post", 0) < MIN_GAP * 60:
+                log(f"Пауза: прошлый пост менее {MIN_GAP} минут назад, ждём {m}-й минуты")
+            elif not quotes:
+                log(f"{QUOTES_FILE} пуст — нечего постить")
+            else:
+                text, author, img = quotes[state["idx"] % len(quotes)]
+                if send_post(text, author, img):
+                    state["idx"] = (state["idx"] + 1) % len(quotes)
+                    state["done"].append(f"{hour}:{m}")
+                    state["last_post"] = int(time.time())
+                    sent_this_hour += 1
+                    log(f"Отправлено: {text or img}")
+                else:
+                    log("Пост не ушёл, повторю на следующей проверке")
 
-    idx = st.get("idx", 0)
-    if idx >= len(quotes):
-        idx = 0
+        # --- ключевой момент: коммитим только реальные изменения ---
+        sig = state_signature(state)
+        if sig != pushed:
+            save_state_file(state)
+            git_commit_push("update state")
+            pushed = state_signature(state)
+        # иначе: состояние не трогаем и не коммитим вовсе
 
-    sched = st["sched"]
-    done = st.get("done", 0)
-    minute = now.hour * 60 + now.minute
+        if i < CHECKS:
+            time.sleep(CHECK_EVERY)
 
-    if done >= len(sched):
-        print(f"Час отработан: {done} пост(ов). Минуты следующего часа: {sched}")
-        save_state(st)
-        commit_state()
-        return
-
-    target = sched[done]
-    target_abs = now.hour * 60 + target
-
-    if minute < target_abs:
-        print(f"Ещё рано: пост в {target:02d}-й минуте часа (сейчас {now.strftime('%H:%M')})")
-        save_state(st)
-        commit_state()
-        return
-
-    last = st.get("last_sent", 0)
-    if last and time.time() - last < MIN_PAUSE:
-        # пропускаем эту минуту, следующая проверка возьмёт следующую запланированную
-        print(f"Пауза: прошлый пост менее 15 минут назад, ждём {target:02d}-й минуты")
-        st["done"] = done + 1
-        save_state(st)
-        commit_state()
-        return
-
-    text, author, image = quotes[idx]
-    try:
-        send(text, author, image)
-    except Exception as e:
-        print(f"Ошибка отправки: {e} — повтор на следующей проверке")
-        save_state(st)
-        commit_state()
-        return
-
-    print(f"Отправлено: {text[:60] if text else '(только фото)'}{'…' if len(text) > 60 else ''}")
-    st["idx"] = (idx + 1) % len(quotes)
-    st["done"] = done + 1
-    st["last_sent"] = round(time.time(), 3)
-    st["last_min"] = target
-    save_state(st)
-    commit_state()
+    log("Цикл завершён")
 
 
 if __name__ == "__main__":
