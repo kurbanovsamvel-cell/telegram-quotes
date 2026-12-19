@@ -1,0 +1,20 @@
+name: Post quote to channel
+
+on:
+  schedule:
+    - cron: "0 6,12,18 * * *"   # 9:00, 15:00 и 21:00 по Москве (UTC+3)
+  workflow_dispatch:             # кнопка «Запустить вручную»
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Post
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+        run: |
+          pip install requests
+          python post_bot.py
