@@ -18,28 +18,18 @@ QUOTES_FILE = "quotes.csv"
 MIN_PAUSE = 15 * 60  # минимальная пауза между постами, сек
 
 
-def plan_hour():
-    """Случайное число постов в час (1-3) и случайные минуты с паузой >= 15 мин."""
-    n = random.choice([1, 2, 3])
-    mins = [random.randint(0, 40)]
-    while len(mins) < n:
-        nxt = mins[-1] + random.randint(15, 25)
-        if nxt > 55:
-            break
-        mins.append(nxt)
-    return sorted(mins)
-
-
 def load_quotes():
     rows = []
     with open(QUOTES_FILE, encoding="utf-8-sig") as f:
         for row in csv.reader(f, delimiter=";"):
             row = [c.strip() for c in row]
-            if not row or not row[0]:
+            if not row:
                 continue
-            text = row[0]
+            text = row[0] if len(row) > 0 else ""
             author = row[1] if len(row) > 1 and row[1] else ""
             image = row[2] if len(row) > 2 and row[2] else ""
+            if not text and not image:
+                continue  # полностью пустая строка
             rows.append((text, author, image))
     return rows
 
@@ -54,45 +44,68 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False)
 
 
+def plan_hour():
+    # случайное число постов 1-3 и случайные минуты с паузой >= 15 минут
+    n = random.choices([1, 2, 3], weights=[4, 4, 2])[0]
+    pool = [m for m in range(0, 60, 5)]
+    if n == 1:
+        pool = [m for m in pool if m <= 30]
+    random.shuffle(pool)
+    minutes = []
+    for m in pool:
+        if all(abs(m - x) >= 15 for x in minutes):
+            minutes.append(m)
+            if len(minutes) == n:
+                break
+    return sorted(minutes)
+
+
 def send(text, author, image):
-    full = f"{text}\n\n— {author}" if author else text
     api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
+    parts = []
+    if text:
+        parts.append(text)
+    if author:
+        parts.append(f"— {author}")
+    full = "\n\n".join(p for p in parts if p)
+
     if image:
+        data = {"chat_id": CHANNEL_ID}
+        if full:
+            data["caption"] = full[:1024]
         if image.startswith("http"):
-            r = requests.post(api + "sendPhoto", data={
-                "chat_id": CHANNEL_ID,
-                "photo": image,
-                "caption": full[:1024],
-            }, timeout=30)
+            data["photo"] = image
+            r = requests.post(api + "sendPhoto", data=data, timeout=60)
         else:
-            with open(image, "rb") as fh:
-                r = requests.post(api + "sendPhoto", data={
-                    "chat_id": CHANNEL_ID,
-                    "caption": full[:1024],
-                }, files={"photo": fh}, timeout=60)
+            try:
+                fh = open(image, "rb")
+            except FileNotFoundError:
+                raise RuntimeError(f"Файл не найден в репозитории: {image}")
+            with fh:
+                files = {"photo": fh}
+                r = requests.post(api + "sendPhoto", data=data, files=files, timeout=60)
     else:
         r = requests.post(api + "sendMessage", data={
             "chat_id": CHANNEL_ID,
             "text": full,
         }, timeout=30)
+
     if r.status_code != 200 or not r.json().get("ok"):
         raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
 
 
 def commit_state():
     for attempt in range(3):
+        subprocess.run(["git", "pull", "--rebase"], check=False)
         subprocess.run(["git", "add", STATE_FILE], check=True)
-        r = subprocess.run(["git", "commit", "-m", "update state"],
-                           capture_output=True, text=True)
+        r = subprocess.run(["git", "commit", "-m", "update state"], check=False)
         if r.returncode != 0:
-            return  # нечего коммитить — состояние не менялось
-        p = subprocess.run(["git", "pull", "--rebase"], capture_output=True, text=True)
-        p2 = subprocess.run(["git", "push"], capture_output=True, text=True)
-        if p2.returncode == 0:
+            return  # нечего коммитить
+        p = subprocess.run(["git", "push"], check=False)
+        if p.returncode == 0:
             return
-        print("push не прошёл, повторяю...")
-        time.sleep(2)
-    print("Не удалось запушить состояние — пост уже отправлен, состояние потеряется")
+        time.sleep(5)
+    print("Не удалось запушить состояние после 3 попыток — продолжим в следующей проверке")
 
 
 def main():
@@ -102,16 +115,14 @@ def main():
         return
 
     now = datetime.now(MSK)
-    today = now.strftime("%Y-%m-%d")
     st = load_state()
+    hour_key = now.strftime("%Y-%m-%d %H")
 
-    # новый день (или старый формат состояния) — планируем случайное число
-    # постов в час и случайные минуты этого часа
-    if st.get("day") != today or st.get("sched_ver") != 2 or not (1 <= len(st.get("sched", [])) <= 3):
-        st["day"] = today
-        st["sched_ver"] = 2
+    if st.get("hour") != hour_key or not st.get("sched"):
+        st["hour"] = hour_key
         st["sched"] = plan_hour()
         st["done"] = 0
+        print(f"Новый час: план минут {st['sched']}")
     st["len"] = len(quotes)
 
     idx = st.get("idx", 0)
@@ -123,12 +134,12 @@ def main():
     minute = now.hour * 60 + now.minute
 
     if done >= len(sched):
-        print(f"Час отработан: {done} пост(ов). Минуты следующего часа: {sched}")
+        print(f"Час отработан: {done} пост(ов)")
         save_state(st)
         commit_state()
         return
 
-    target = sched[done]  # минута в пределах часа
+    target = sched[done]
     target_abs = now.hour * 60 + target
 
     if minute < target_abs:
@@ -151,8 +162,8 @@ def main():
         print(f"Ошибка отправки: {e} — повтор на следующей проверке")
         return
 
-    print(f"Отправлено ({done + 1}/{len(sched)} за этот час): "
-          f"{text[:60]}{'…' if len(text) > 60 else ''}")
+    desc = text or "(фото без подписи)"
+    print(f"Отправлено: {desc[:60]}{'…' if len(desc) > 60 else ''}")
     st["idx"] = (idx + 1) % len(quotes)
     st["done"] = done + 1
     st["last_sent"] = round(time.time(), 3)
@@ -163,4 +174,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-
