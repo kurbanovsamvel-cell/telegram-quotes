@@ -1,1 +1,17 @@
-{"idx": 6, "day": "2026-12-19", "sched": [0, 25], "len": 83, "done": 2, "last_sent": 1797706310.638, "last_min": 0, "sched_ver": 2, "hour": "2026-12-19 21"}
+{
+  "idx": 6,
+  "day": "2026-12-19",
+  "sched": [
+    0,
+    25
+  ],
+  "len": 83,
+  "done": 2,
+  "last_sent": 1797706310.638,
+  "last_min": 0,
+  "sched_ver": 2,
+  "hour": "2026-12-19 21",
+  "last_post": "",
+  "plan": {},
+  "fails": 0
+}
