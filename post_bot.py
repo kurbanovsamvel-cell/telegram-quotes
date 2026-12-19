@@ -42,22 +42,43 @@ def save_state(st):
         json.dump(st, f, ensure_ascii=False)
 
 
+def git(*args, **kw):
+    return subprocess.run(["git", *args], capture_output=True, text=True, **kw)
+
+
+def commit_state():
+    # подтягиваем чужие правки, чтобы не столкнуться с push
+    git("pull", "--rebase")
+    git("add", STATE_FILE)
+    git("commit", "-m", "update state")
+    p = git("push")
+    if p.returncode != 0:
+        # повторная попытка: забрать свежие изменения и запушить ещё раз
+        git("pull", "--rebase")
+        p2 = git("push")
+        if p2.returncode != 0:
+            # конфликт состояния — берём версию с GitHub, посты не страдают
+            git("rebase", "--abort")
+            git("reset", "--hard", "origin/main")
+            print("Состояние не запушено (конфликт) — возьму свежее с GitHub на следующей проверке")
+
+
 def send(text, author, image):
     full = f"{text}\n\n— {author}" if author else text
     api = f"https://api.telegram.org/bot{BOT_TOKEN}/"
     if image:
-        if image.startswith("http://") or image.startswith("https://"):
-            # ссылка на картинку в интернете
+        if image.startswith("http"):
             r = requests.post(api + "sendPhoto", data={
                 "chat_id": CHANNEL_ID,
                 "photo": image,
                 "caption": full[:1024],
             }, timeout=30)
         else:
-            # путь к файлу внутри репозитория (например, images/photo.jpg)
-            if not os.path.exists(image):
+            # файл лежит в репозитории (images/...)
+            path = os.path.normpath(image)
+            if not os.path.isfile(path):
                 raise RuntimeError(f"Файл не найден в репозитории: {image}")
-            with open(image, "rb") as fh:
+            with open(path, "rb") as fh:
                 r = requests.post(api + "sendPhoto", data={
                     "chat_id": CHANNEL_ID,
                     "caption": full[:1024],
@@ -69,12 +90,6 @@ def send(text, author, image):
         }, timeout=30)
     if r.status_code != 200 or not r.json().get("ok"):
         raise RuntimeError(f"Telegram: {r.status_code} {r.text[:200]}")
-
-
-def commit_state():
-    subprocess.run(["git", "add", STATE_FILE], check=True)
-    subprocess.run(["git", "commit", "-m", "update state"], check=False)
-    subprocess.run(["git", "push"], check=False)
 
 
 def main():
@@ -142,3 +157,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
