@@ -54,17 +54,38 @@ def now_msk():
     return datetime.now(MSK)
 
 
+def _to_int(v, default=0):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def _to_minutes(v):
+    if not isinstance(v, list):
+        return []
+    out = []
+    for m in v:
+        mi = _to_int(m, -1)
+        if 0 <= mi < 60:
+            out.append(mi)
+    return sorted(set(out))
+
+
 def load_state():
+    """Читает state.json и чинит любое битое содержимое — никогда не падает."""
     state = {"idx": 0, "plan_hour": None, "plan_minutes": [],
              "sent": 0, "last_post": None}
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             raw = json.load(f)
-        state["idx"] = int(raw.get("idx", 0))
-        state["plan_hour"] = raw.get("plan_hour")
-        pm = raw.get("plan_minutes", [])
-        state["plan_minutes"] = [int(m) for m in pm if isinstance(m, int)]
-        state["sent"] = int(raw.get("sent", 0))
+        if not isinstance(raw, dict):
+            raise ValueError("state.json не словарь")
+        state["idx"] = max(0, _to_int(raw.get("idx")))
+        if isinstance(raw.get("plan_hour"), int) and 0 <= raw["plan_hour"] < 24:
+            state["plan_hour"] = raw["plan_hour"]
+        state["plan_minutes"] = _to_minutes(raw.get("plan_minutes"))
+        state["sent"] = max(0, _to_int(raw.get("sent")))
         lp = raw.get("last_post")
         if lp:
             try:
@@ -212,8 +233,6 @@ def send_line(line, line_no):
     text = parts[0] if len(parts) > 0 else ""
     author = parts[1] if len(parts) > 1 else ""
     media = parts[2] if len(parts) > 2 and parts[2] else ""
-    if len(parts) > 3 and not media:
-        media = parts[3] if parts[3] else ""
     kind = media_kind(media)
     url = resolve_media(media) if media else None
     cap = caption_for(text, author)
@@ -230,6 +249,14 @@ def send_line(line, line_no):
     return tg_post("sendMessage", {"chat_id": CHANNEL_ID, "text": cap or text}), bool(cap)
 
 
+def state_str(state):
+    return (f"idx={state['idx']}, план={state['plan_minutes']}, "
+            f"отправлено={state['sent']}, "
+            f"последний пост={state['last_post']:%d.%m %H:%M}" if state["last_post"]
+            else f"idx={state['idx']}, план={state['plan_minutes']}, "
+                 f"отправлено={state['sent']}, последний пост=нет")
+
+
 def run():
     if BOT_TOKEN and CHANNEL_ID:
         log("Секреты: BOT_TOKEN есть, CHANNEL_ID есть")
@@ -238,6 +265,8 @@ def run():
 
     state = load_state()
     quotes = read_quotes()
+    log(f"Состояние на старте: {state_str(state)}")
+    log(f"Цитат в списке: {len(quotes)}")
     if not quotes:
         log("Нет цитат — прогон завершается")
         run_idle_checks()
@@ -257,6 +286,7 @@ def run():
                 save_state(state)
 
             state = sync_state()
+            log(f"После синка: {state_str(state)}")
             plan = sorted(state["plan_minutes"])
             sent = state["sent"]
             while sent < len(plan) and now.minute >= plan[sent]:
