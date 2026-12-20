@@ -55,7 +55,7 @@ jobs:
             --status queued --limit 5 --json databaseId \
             --jq "[.[] | select(.databaseId != $RUN_ID)] | length")
           if [ "$ACTIVE" -gt 0 ] || [ "$PENDING" -gt 0 ]; then
-            echo "Already running - skip relaunch"
+            echo "Уже есть активный прогон — самозапуск пропущен, петля невозможна"
             exit 0
           fi
           curl -s -o /dev/null -w "self-relaunch: HTTP %{http_code}\n" \
