@@ -45,6 +45,9 @@ PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".3gp")
 CAPTION_LIMIT = 1000
 
+CTA_PROBABILITY = 0.25  # шанс появления призыва в посте (0.0 = никогда)
+CTA_TEXT = "\U0001F4CC Подписывайся на канал: https://t.me/psy_support_office"
+
 
 def log(msg):
     print(msg, flush=True)
@@ -222,6 +225,11 @@ def caption_for(text, author):
     if author:
         parts.append(f"— {author}")
     cap = "\n".join(parts)
+    # Призыв «подписаться»: с шансом CTA_PROBABILITY, но не дважды,
+    # если в цитате уже есть ссылка на Telegram.
+    has_tg_link = "t.me/" in cap
+    if not has_tg_link and random.random() < CTA_PROBABILITY:
+        cap = (cap + "\n\n" + CTA_TEXT) if cap else CTA_TEXT
     if len(cap) > CAPTION_LIMIT:
         cap = cap[:CAPTION_LIMIT - 1] + "…"
     return cap
@@ -236,9 +244,11 @@ def send_line(line, line_no):
     kind = media_kind(media)
     url = resolve_media(media) if media else None
     cap = caption_for(text, author)
-    log(f"Строка {line_no}: текст={'да' if text else 'нет'}, "
-        f"автор={'да' if author else 'нет'}, "
-        f"медиа={media if media else 'нет'} ({kind if kind else '-'})")
+    t = "да" if text else "нет"
+    a = "да" if author else "нет"
+    m = media if media else "нет"
+    k = kind if kind else "-"
+    log(f"Строка {line_no}: текст={t}, автор={a}, медиа={m} ({k})")
     if kind and url:
         method = {"photo": "sendPhoto", "animation": "sendAnimation",
                   "video": "sendVideo"}[kind]
@@ -251,98 +261,8 @@ def send_line(line, line_no):
 
 def state_str(state):
     if state["last_post"]:
-        return (f"idx={state['idx']}, план={state['plan_minutes']}, "
-                f"отправлено={state['sent']}, "
-                f"последний пост={state['last_post']:%d.%m %H:%M}")
-    return (f"idx={state['idx']}, план={state['plan_minutes']}, "
-            f"отправлено={state['sent']}, последний пост=нет")
-
-
-def run():
-    if BOT_TOKEN and CHANNEL_ID:
-        log("Секреты: BOT_TOKEN есть, CHANNEL_ID есть")
-    else:
-        log("ВНИМАНИЕ: секреты не заданы, посты не будут отправляться")
-
-    state = load_state()
-    quotes = read_quotes()
-    log(f"Состояние на старте: {state_str(state)}")
-    log(f"Цитат в списке: {len(quotes)}")
-    if not quotes:
-        log("Нет цитат — прогон завершается")
-        run_idle_checks()
-        return
-
-    for check in range(1, CHECKS + 1):
-        try:
-            now = now_msk()
-            log(f"--- проверка {check}/{CHECKS}, время {now:%H:%M:%S} МСК ---")
-
-            if state["plan_hour"] != now.hour:
-                log(f"Час отработан: {state['sent']} пост(ов)")
-                state["plan_hour"] = now.hour
-                state["plan_minutes"] = new_plan()
-                state["sent"] = 0
-                log(f"Новый час: план минут {state['plan_minutes']}")
-                save_state(state)
-
-            state = sync_state()
-            log(f"После синка: {state_str(state)}")
-            plan = sorted(state["plan_minutes"])
-            sent = state["sent"]
-            while sent < len(plan) and now.minute >= plan[sent]:
-                if state["idx"] >= len(quotes):
-                    log("Список кончился — начинаем с первой строки")
-                    state["idx"] = 0
-                if state["last_post"]:
-                    gap_min = (now - state["last_post"]).total_seconds() / 60
-                    if gap_min < MIN_POST_INTERVAL:
-                        log(f"Предыдущий пост был {gap_min:.0f} мин назад "
-                            f"(< {MIN_POST_INTERVAL}) — защита от дублей, пропускаю")
-                        sent += 1
-                        break
-                line = quotes[state["idx"]]
-                ok, _ = send_line(line, state["idx"] + 1)
-                if ok:
-                    state["idx"] += 1
-                    state["sent"] += 1
-                    state["last_post"] = now
-                    sent += 1
-                    log(f"Отправлено: строка {state['idx']}")
-                    save_state(state)
-                else:
-                    log("Не удалось отправить — попробую на следующей проверке")
-                    break
-            log(f"Проверка завершена: отправлено по плану {sent}/{len(plan) if plan else 0}")
-        except Exception as e:
-            log(f"Ошибка на проверке {check}: {e}")
-            traceback.print_exc()
-            log("Продолжаю работу (пауза всё равно будет выдержана)")
-
-        if check < CHECKS:
-            log("Пауза: ждём 5 минут")
-            time.sleep(CHECK_INTERVAL)
-
-    log("Прогон завершён штатно")
-
-
-def run_idle_checks():
-    """Нет цитат: держим паузы, чтобы прогон жил отведённое время и не зацикливался."""
-    for check in range(1, CHECKS + 1):
-        log(f"--- холостая проверка {check}/{CHECKS} ---")
-        if check < CHECKS:
-            time.sleep(CHECK_INTERVAL)
-    log("Прогон завершён штатно (без цитат)")
-
-
-if __name__ == "__main__":
-    try:
-        run()
-    except Exception:
-        traceback.print_exc()
-        log("Аварийный fallback: выдерживаю паузы, чтобы не зациклиться")
-        try:
-            run_idle_checks()
-        except Exception:
-            traceback.print_exc()
-        sys.exit(0)
+        return ("idx=%s, план=%s, отправлено=%s, последний пост=%s" % (
+            state["idx"], state["plan_minutes"], state["sent"],
+            state["last_post"].strftime("%d.%m %H:%M")))
+    return ("idx=%s, план=%s, отправлено=%s, последний пост=нет" % (
+        state["idx"], state["plan_minutes"], state["sent"]))
