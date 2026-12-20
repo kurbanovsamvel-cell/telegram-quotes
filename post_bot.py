@@ -1,9 +1,9 @@
 # === post_bot.py — публикация цитат в Telegram-канал (московское время) ===
 # Формат quotes.csv: Текст;Автор;путь_к_медиа
-#   Текст;Автор;            -> текст + подпись "— Автор"
+#   Текст;Автор;             -> текст + подпись "— Автор"
 #   Текст;Автор;images/f.jpg -> фото/видео/gif + текст и автор в подписи
-#   Текст;;                 -> просто текст
-#   ;;images/foto2.jpeg     -> только медиа без подписи
+#   Текст;;                  -> просто текст
+#   ;;images/foto2.jpeg      -> только медиа без подписи
 # Медиа: .jpg/.jpeg/.png/.webp (фото), .gif (анимация),
 #        .mp4/.mov/.m4v/.mkv/.webm/.avi/.3gp (видео)
 # Локальный путь images/... автоматически превращается в raw-ссылку GitHub.
@@ -35,7 +35,7 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "")
 MEDIA_DIR = "images"
 RAW_BASE = f"https://raw.githubusercontent.com/{REPO}/{BRANCH}"
 
-CHECKS = 4            # проверок за прогон
+CHECKS = 12           # проверок за прогон (12 x 5 мин = 1 час)
 CHECK_INTERVAL = 300  # 5 минут между проверками
 MIN_GAP = 15          # минимальная пауза между постами, минут
 MIN_POST_INTERVAL = 12  # защита от дублей: не чаще, чем раз в 12 минут
@@ -250,11 +250,12 @@ def send_line(line, line_no):
 
 
 def state_str(state):
+    if state["last_post"]:
+        return (f"idx={state['idx']}, план={state['plan_minutes']}, "
+                f"отправлено={state['sent']}, "
+                f"последний пост={state['last_post']:%d.%m %H:%M}")
     return (f"idx={state['idx']}, план={state['plan_minutes']}, "
-            f"отправлено={state['sent']}, "
-            f"последний пост={state['last_post']:%d.%m %H:%M}" if state["last_post"]
-            else f"idx={state['idx']}, план={state['plan_minutes']}, "
-                 f"отправлено={state['sent']}, последний пост=нет")
+            f"отправлено={state['sent']}, последний пост=нет")
 
 
 def run():
@@ -326,7 +327,7 @@ def run():
 
 
 def run_idle_checks():
-    """Нет цитат: держим паузы, чтобы прогон жил ~15 минут и не зацикливался."""
+    """Нет цитат: держим паузы, чтобы прогон жил отведённое время и не зацикливался."""
     for check in range(1, CHECKS + 1):
         log(f"--- холостая проверка {check}/{CHECKS} ---")
         if check < CHECKS:
