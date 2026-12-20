@@ -10,7 +10,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: quote-posting
+  group: post-quote
   cancel-in-progress: false
 
 jobs:
@@ -21,7 +21,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -31,20 +31,38 @@ jobs:
 
       - name: Git config
         run: |
-          git config user.name "quote-bot"
-          git config user.email "actions@users.noreply.github.com"
+          git config user.name "state-bot"
+          git config user.email "state-bot@users.noreply.github.com"
 
       - name: Run bot
         env:
+          PYTHONUNBUFFERED: "1"
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-          PYTHONUNBUFFERED: "1"
         run: python post_bot.py
 
-      - name: Restart workflow (self-relaunch)
+      - name: Restart workflow (self-relaunch, no loop)
         if: always()
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          curl -s -o /dev/null -w "self-relaunch: HTTP %{http_code}\n"             -X POST             -H "Authorization: Bearer $GH_TOKEN"             -H "Accept: application/vnd.github+json"             https://api.github.com/repos/$REPO/actions/workflows/post.yml/dispatches             -d '{"ref":"main"}'
+          ACTIVE=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "post.yml" \
+            --status in_progress \
+            --limit 1 --json databaseId | grep -c databaseId || true)
+          PENDING=$(gh run list \
+            --repo "${{ github.repository }}" \
+            --workflow "post.yml" \
+            --status queued \
+            --limit 1 --json databaseId | grep -c databaseId || true)
+          if [ "$ACTIVE" -gt 0 ] || [ "$PENDING" -gt 0 ]; then
+            echo "Уже есть активный прогон — самозапуск пропущен, петля невозможна"
+            exit 0
+          fi
+          curl -s -o /dev/null -w "self-relaunch: HTTP %{http_code}\n" \
+            -X POST \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/post.yml/dispatches" \
+            -d '{"ref":"main"}'
