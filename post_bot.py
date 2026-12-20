@@ -1,260 +1,266 @@
 # -*- coding: utf-8 -*-
-"""Постинг цитат в Telegram-канал по случайному расписанию. Время — московское (UTC+3)."""
-import json
+"""
+Telegram-бот цитат для канала (GitHub Actions).
+Живёт по московскому времени (UTC+3). Один прогон = 4 проверки с шагом 5 минут.
+Всегда завершается с кодом 0 — сбой одной проверки не рвёт цепочку самозапуска.
+"""
 import os
+import sys
+import json
+import time
 import random
 import subprocess
+import traceback
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import requests
 
-# Москва: постоянный UTC+3, без перевода часов — фиксированный сдвиг надёжнее зоны из базы
-MSK = timezone(timedelta(hours=3), name="MSK")
+BASE = Path(__file__).resolve().parent
+STATE_FILE = BASE / "state.json"
+QUOTES_FILE = BASE / "quotes.csv"
 
-BOT_TOKEN = (os.environ.get("BOT_TOKEN") or os.environ.get("TELEGRAM_TOKEN") or "").strip()
-CHANNEL_ID = (os.environ.get("CHANNEL_ID") or os.environ.get("CHAT_ID") or "").strip()
-
-STATE_FILE = "state.json"
-QUOTES_FILE = "quotes.csv"
-PAUSE_MIN = 15  # минимальная пауза между постами, минут
-
-
-def msk_now():
-    return datetime.now(MSK)
+MOSCOW = timezone(timedelta(hours=3))
+MIN_PAUSE = 15 * 60          # минимальная пауза между постами, сек
+CHECKS_PER_RUN = 4           # проверок за один прогон
+CHECK_INTERVAL = 5 * 60      # шаг между проверками, сек
 
 
-def log(msg):
-    print(msg, flush=True)
+def now_msk():
+    return datetime.now(MOSCOW)
 
 
-def run_git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True)
+def parse_ts(raw):
+    """Разбирает метку времени из state.json. Старые записи (UTC, без смещения
+    или с Z/00:00) пересчитываются в московское время."""
+    if not raw:
+        return None
+    s = str(raw).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:            # старый формат без смещения = UTC
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(MOSCOW)
 
 
-def git_sync():
-    """Подтянуть свежие правки из репозитория (свои локальные спрятать и вернуть)."""
-    run_git("pull", "--rebase", "--autostash")
+def fmt_ts(dt):
+    return dt.isoformat(timespec="seconds")
 
-
-# ---------------- состояние ----------------
 
 def load_state():
     try:
         with open(STATE_FILE, encoding="utf-8") as f:
             st = json.load(f)
-        if not isinstance(st, dict):
-            raise ValueError
     except Exception:
         st = {}
     st.setdefault("idx", 0)
     st.setdefault("plan_hour", -1)
     st.setdefault("plan_minutes", [])
     st.setdefault("sent", 0)
-    lp = st.get("last_post")
-    if lp:
-        try:
-            dt = datetime.fromisoformat(lp)
-            if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)  # старые записи были в UTC
-            st["_last_post_dt"] = dt.astimezone(MSK)
-        except Exception:
-            st["_last_post_dt"] = None
-    else:
-        st["_last_post_dt"] = None
+    st["last_post"] = parse_ts(st.get("last_post"))
     return st
 
 
-def state_to_json(state):
-    out = {
-        "idx": state["idx"],
-        "plan_hour": state["plan_hour"],
-        "plan_minutes": state["plan_minutes"],
-        "sent": state["sent"],
-        "last_post": state.get("last_post"),
-    }
-    return json.dumps(out, ensure_ascii=False, indent=2) + "\n"
-
-
-def save_state_if_changed(state):
-    raw_new = state_to_json(state)
-    try:
-        with open(STATE_FILE, encoding="utf-8") as f:
-            raw_old = f.read()
-    except FileNotFoundError:
-        raw_old = None
-    if raw_new == raw_old:
-        return  # менять нечего — без коммита
+def save_state(st):
+    out = dict(st)
+    if out.get("last_post"):
+        out["last_post"] = fmt_ts(out["last_post"])
+    else:
+        out.pop("last_post", None)
     with open(STATE_FILE, "w", encoding="utf-8") as f:
-        f.write(raw_new)
-    run_git("add", STATE_FILE)
-    run_git("commit", "-m", "update state")
-    run_git("pull", "--rebase", "--autostash")
-    push = run_git("push")
-    if push.returncode != 0:
-        log("Не удалось запушить состояние: " + (push.stderr or "").strip()[:200])
-    else:
-        log("Состояние сохранено и запушено")
+        json.dump(out, f, ensure_ascii=False, indent=2)
 
 
-# ---------------- план часа ----------------
-
-def build_hour_plan(last_abs_minute, hour):
-    """Случайный план минут на час (1-3 поста) с паузой >= 15 мин от последнего поста.
-
-    last_abs_minute — абсолютная минута суток предыдущего поста (0..1439) или None.
-    """
+def new_plan():
+    """1-3 минуты в часе, между любыми двумя >= 15 минут."""
     k = random.randint(1, 3)
-    chosen = []
-    last = last_abs_minute
-    for _ in range(k):
-        valid = [m for m in range(60)
-                 if last is None or (hour * 60 + m) - last >= PAUSE_MIN]
-        if not valid:
+    minutes = []
+    first_max = 59 - (k - 1) * MIN_PAUSE // 60
+    m = random.randint(1, max(first_max, 1))
+    minutes.append(m)
+    for _ in range(k - 1):
+        lo = minutes[-1] + MIN_PAUSE // 60
+        if lo > 59:
             break
-        m = random.choice(valid)
-        chosen.append(m)
-        last = hour * 60 + m
-    if not chosen:  # теоретически недостижимо, но подстрахуемся
-        chosen = [59]
-    return sorted(chosen)
+        minutes.append(random.randint(lo, 59))
+    return sorted(minutes)
 
 
-# ---------------- цитаты ----------------
-
-def parse_quotes():
-    quotes = []
+def load_quotes():
     try:
-        with open(QUOTES_FILE, encoding="utf-8") as f:
-            for raw in f:
-                line = raw.rstrip("\n").rstrip("\r")
-                if not line.strip():
-                    continue
-                parts = line.split(";")
-                text = parts[0].strip() if len(parts) > 0 else ""
-                author = parts[1].strip() if len(parts) > 1 else ""
-                image = parts[2].strip() if len(parts) > 2 else ""
-                if not text and not image:
-                    continue
-                quotes.append({"text": text, "author": author, "image": image})
-    except FileNotFoundError:
-        log("Файл quotes.csv не найден")
-    return quotes
+        lines = [l.strip() for l in QUOTES_FILE.read_text(encoding="utf-8").splitlines()]
+    except Exception:
+        return []
+    lines = [l for l in lines if l.strip()]
+    if lines and lines[0].lower().startswith("text"):
+        lines = lines[1:]           # заголовок
+    return lines
 
 
-def build_caption(q):
-    if q["text"] and q["author"]:
-        return q["text"] + "\n\n— " + q["author"]
-    if q["author"]:
-        return "— " + q["author"]
-    return q["text"]
+def parse_line(line):
+    """Форматы строк quotes.csv:
+       текст;;автор            -> текст с подписью автора
+       текст;;images/file.jpg  -> фото с подписью
+       ;;images/file.jpg       -> «немое» фото без подписи
+       текст                    -> просто текст
+    """
+    parts = line.split(";;")
+    if len(parts) >= 2:
+        text = parts[0].strip()
+        tail = parts[1].strip()
+        if tail.lower().startswith("images/"):
+            return ("photo", text, tail)
+        return ("text_author", text, tail)
+    return ("text", line.strip(), None)
 
 
-# ---------------- отправка ----------------
+def tg_send(method, token, **kwargs):
+    files = kwargs.pop("files", None)
+    r = requests.post(
+        f"https://api.telegram.org/bot{token}/{method}",
+        data=kwargs, files=files, timeout=30,
+    )
+    try:
+        data = r.json()
+    except Exception:
+        data = {}
+    if not (r.ok and data.get("ok")):
+        raise RuntimeError(f"{method}: HTTP {r.status_code}, {str(data)[:200]}")
+    return data
 
-def tg_url(method):
-    return "https://api.telegram.org/bot{}/{}".format(BOT_TOKEN, method)
 
-
-def send_message(caption):
-    r = requests.post(tg_url("sendMessage"),
-                      json={"chat_id": CHANNEL_ID, "text": caption[:4096]},
-                      timeout=30)
-    r.raise_for_status()
-
-
-def send_photo(caption, image):
-    if image.startswith("http://") or image.startswith("https://"):
-        data = {"chat_id": CHANNEL_ID}
-        if caption:
-            data["caption"] = caption[:1024]
-        r = requests.post(tg_url("sendPhoto"), data=data, timeout=60)
-        r.raise_for_status()
+def send_post(token, chat, item, text, image):
+    if item == "photo":
+        caption = text if text else None
+        if caption and len(caption) > 1024:
+            caption = caption[:1021] + "…"
+        with open(BASE / image, "rb") as fh:
+            kwargs = {"chat_id": chat, "files": {"photo": fh}}
+            if caption:
+                kwargs["caption"] = caption
+            tg_send("sendPhoto", token, **kwargs)
     else:
-        if not os.path.exists(image):
-            raise FileNotFoundError("Файл не найден в репозитории: " + image)
-        data = {"chat_id": CHANNEL_ID}
-        if caption:
-            data["caption"] = caption[:1024]
-        with open(image, "rb") as fh:
-            r = requests.post(tg_url("sendPhoto"), data=data,
-                              files={"photo": fh}, timeout=120)
-            r.raise_for_status()
+        if item == "text_author" and text:
+            text = f"{text}\n\n— {image}"
+        if len(text) > 4096:
+            text = text[:4093] + "…"
+        tg_send("sendMessage", token, chat_id=chat, text=text)
 
 
-# ---------------- основной цикл ----------------
+def git_pull_push():
+    """Подтягивает свежие правки и пушит state.json, если он изменился."""
+    try:
+        subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"],
+                       capture_output=True, timeout=120)
+    except Exception:
+        pass
+    changed = subprocess.run(["git", "status", "--porcelain", "state.json"],
+                             capture_output=True, text=True).stdout.strip()
+    if not changed:
+        return False
+    try:
+        subprocess.run(["git", "add", "state.json"], check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-m", "Update state.json"],
+                       check=True, capture_output=True)
+        subprocess.run(["git", "push", "origin", "main"],
+                       check=True, capture_output=True, timeout=120)
+        return True
+    except Exception:
+        traceback.print_exc()
+        return False
+
+
+def check(idx):
+    now = now_msk()
+    print(f"--- проверка {idx + 1}/{CHECKS_PER_RUN}, время {now:%H:%M:%S} МСК ---")
+
+    # свежее состояние с GitHub
+    try:
+        subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"],
+                       capture_output=True, timeout=120)
+    except Exception:
+        pass
+
+    st = load_state()
+
+    token = os.environ.get("BOT_TOKEN", "")
+    chat = os.environ.get("CHANNEL_ID", "") or os.environ.get("CHAT_ID", "")
+    print(f"Секреты: BOT_TOKEN {'есть' if token else 'НЕТ'}, "
+          f"CHANNEL_ID {'есть' if chat else 'НЕТ'}")
+
+    # смена часа -> новый план
+    if st["plan_hour"] != now.hour:
+        print(f"Час отработан: {st['sent']} пост(ов)")
+        st["plan_hour"] = now.hour
+        st["plan_minutes"] = new_plan()
+        st["sent"] = 0
+        print(f"Новый час: план минут {st['plan_minutes']}")
+        if save_and_push(st):
+            print("Состояние сохранено и запушено")
+
+    if not token or not chat:
+        print("Нет секретов — проверка прервана (не ошибка)")
+        return CHECK_INTERVAL
+
+    quotes = load_quotes()
+    plan = st["plan_minutes"]
+    sent = st["sent"]
+    last = st["last_post"]
+    cur_min = now.minute
+    due = sum(1 for m in plan if m <= cur_min)
+    to_send = max(0, due - sent)
+
+    if to_send == 0:
+        upcoming = [m for m in plan if m > cur_min]
+        if upcoming and idx + 1 < CHECKS_PER_RUN:
+            nxt = upcoming[0]
+            print(f"Пауза: ждём {nxt}-й минуты")
+        return CHECK_INTERVAL
+
+    for m in plan[sent:due]:
+        now = now_msk()
+        if last and (now - last).total_seconds() < MIN_PAUSE:
+            print(f"Пауза ≥15 минут не прошла — пост на {m}-й минуте отложен")
+            break
+        if st["plan_hour"] != now.hour:
+            break                      # час кончился, недобранное уйдёт в новый час
+        if not quotes:
+            print("quotes.csv пуст — постить нечего")
+            break
+        item, text, extra = parse_line(quotes[st["idx"] % len(quotes)])
+        try:
+            send_post(token, chat, item, text, extra)
+        except Exception as e:
+            print(f"ОШИБКА отправки: {e} — попробуем на следующей проверке")
+            break
+        print(f"Отправлено: {text or '(фото без подписи)'}")
+        st["idx"] += 1
+        st["sent"] += 1
+        st["last_post"] = now_msk()
+        last = st["last_post"]
+        if save_and_push(st):
+            print("Состояние сохранено и запушено")
+
+    return CHECK_INTERVAL
+
+
+def save_and_push(st):
+    save_state(st)
+    return git_pull_push()
+
 
 def main():
-    log("Секреты: BOT_TOKEN {}, CHANNEL_ID {}".format(
-        "есть" if BOT_TOKEN else "НЕТ", "есть" if CHANNEL_ID else "НЕТ"))
-    if not BOT_TOKEN or not CHANNEL_ID:
-        log("Нет BOT_TOKEN или CHANNEL_ID — проверьте секреты")
-        return
-
-    git_sync()
-    now = msk_now()
-    log("Время (МСК): " + now.strftime("%H:%M:%S"))
-    state = load_state()
-    quotes = parse_quotes()
-    if not quotes:
-        log("Список цитат пуст")
-        return
-
-    hour = now.hour
-    if state["plan_hour"] != hour:
-        if state["plan_hour"] != -1:
-            log("Час отработан: {} пост(ов)".format(state["sent"]))
-        prev_abs = None
-        if state["_last_post_dt"] is not None:
-            lp = state["_last_post_dt"].astimezone(MSK)
-            if lp.date() == now.date():
-                prev_abs = lp.hour * 60 + lp.minute
-        plan = build_hour_plan(prev_abs, hour)
-        state["plan_hour"] = hour
-        state["plan_minutes"] = plan
-        state["sent"] = 0
-        log("Новый час: план минут {}".format(plan))
-
-    plan = state["plan_minutes"]
-    sent = state["sent"]
-    if sent >= len(plan):
-        log("Все посты этого часа отправлены")
-        save_state_if_changed(state)
-        return
-
-    next_m = plan[sent]
-    if next_m > now.minute:
-        log("Пауза: ждём {}-й минуты".format(next_m))
-        save_state_if_changed(state)
-        return
-
-    # пора постить; проверим паузу от прошлого поста
-    if state["_last_post_dt"] is not None:
-        delta = (now - state["_last_post_dt"]).total_seconds() / 60.0
-        if delta < PAUSE_MIN:
-            log("Пауза: прошлый пост {:.0f} мин назад, ждём {}-й минуты".format(delta, next_m))
-            save_state_if_changed(state)
-            return
-
-    q = quotes[state["idx"] % len(quotes)]
-    caption = build_caption(q)
-    label = caption.strip() if caption.strip() else "(фото без подписи)"
-    try:
-        if q["image"]:
-            send_photo(caption, q["image"])
-        else:
-            send_message(caption)
-        log("Отправлено: " + label)
-        state["idx"] = (state["idx"] + 1) % len(quotes)
-        state["sent"] = sent + 1
-        state["last_post"] = now.isoformat(timespec="seconds")
-    except FileNotFoundError as e:
-        log(str(e) + " — пост пропущен, счётчик сдвинут")
-        state["idx"] = (state["idx"] + 1) % len(quotes)
-        state["sent"] = sent + 1
-        state["last_post"] = now.isoformat(timespec="seconds")
-
-    save_state_if_changed(state)
+    for i in range(CHECKS_PER_RUN):
+        wait = check(i)
+        if i + 1 < CHECKS_PER_RUN:
+            time.sleep(wait)
+    print("Прогон завершён штатно")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
