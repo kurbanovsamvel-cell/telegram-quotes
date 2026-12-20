@@ -1,7 +1,11 @@
 {
   "idx": 0,
-  "plan_hour": null,
-  "plan_minutes": [],
+  "plan_hour": 18,
+  "plan_minutes": [
+    5,
+    24,
+    46
+  ],
   "sent": 0,
   "last_post": null
 }
