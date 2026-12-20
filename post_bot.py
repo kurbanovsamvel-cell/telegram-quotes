@@ -46,7 +46,7 @@ PHOTO_EXT = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".3gp")
 CAPTION_LIMIT = 1000
 
-CTA_PROBABILITY = 0.25  # шанс появления призыва в посте (0.0 — выключен)
+CTA_PROBABILITY = 0.15  # шанс появления призыва в посте (0.0 — выключен)
 CTA_TEXT = "📌 Подписывайся на канал: https://t.me/psy_support_office"
 TG_LINK_RE = re.compile(r"(?:https?://)?t\.me/", re.IGNORECASE)
 
