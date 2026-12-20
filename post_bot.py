@@ -1,221 +1,203 @@
 # -*- coding: utf-8 -*-
-"""Постинг цитат в Telegram-канал из quotes.csv.
+"""Постинг цитат и медиа (фото/видео/GIF) в Telegram-канал по расписанию.
 
-Формат строки CSV (разделитель ";"):
-  Текст;Автор;images/foto.jpg  -> фото + подпись "Текст
-
-  — Автор"
-  Текст;Автор;                 -> текст + подпись "— Автор" (в одном сообщении)
-  Текст;;                      -> просто текст
-  ;;images/foto2.jpeg          -> только фото без подписи
-Путь к фото: либо http(s)-ссылка, либо файл в репозитории
-(берётся с raw.githubusercontent.com ветки main).
-Состояние: state.json (idx — сколько цитат уже отправлено).
+Строка CSV: Текст;Автор;путь_к_медиа
+  - Текст;Автор;            -> текст + подпись "— Автор"
+  - Текст;Автор;images/x.jpg -> фото/видео + подпись
+  - Текст;;                  -> просто текст
+  - ;;images/x.mp4           -> только медиа, без подписи
 """
-import csv
-import json
-import os
-import random
-import subprocess
-import sys
-import time
-from datetime import datetime, timedelta, timezone
-
-import requests
+import json, os, random, subprocess, sys, time, urllib.request, urllib.error
+from datetime import datetime, timezone, timedelta
 
 try:
     sys.stdout.reconfigure(line_buffering=True)
-    sys.stderr.reconfigure(line_buffering=True)
 except Exception:
     pass
 
 MSK = timezone(timedelta(hours=3))
-CSV_PATH = "quotes.csv"
-STATE_PATH = "state.json"
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHAT = os.environ.get("CHANNEL_ID", "")
-API = f"https://api.telegram.org/bot{TOKEN}"
-CHECKS = 4
-INTERVAL = 300  # 5 минут между проверками
+REPO = os.environ.get("GITHUB_REPOSITORY", "")
+BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 
+IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp")
+ANIM_EXT = (".gif",)
+VIDEO_EXT = (".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".3gp")
 
-def log(*args):
-    print(*args, flush=True)
+def log(msg):
+    print(msg, flush=True)
 
-
-def now_msk():
+def msk_now():
     return datetime.now(MSK)
 
-
-# ---------------- state ----------------
-def load_state():
+def git(args):
+    env = dict(os.environ)
+    env["GIT_TERMINAL_PROMPT"] = "0"
     try:
-        with open(STATE_PATH, encoding="utf-8") as f:
-            s = json.load(f)
-    except Exception:
-        s = {}
-    if not isinstance(s, dict):
-        s = {}
-    s.setdefault("idx", 0)
-    if not isinstance(s.get("idx"), int) or s["idx"] < 0:
-        s["idx"] = 0
-    # старые версии писали sent числом или меткой времени — приводим к списку
-    if not isinstance(s.get("sent"), list):
-        s["sent"] = []
-    s.setdefault("plan", [])
-    return s
-
-
-def make_plan():
-    """1-3 случайные минуты часа с паузой не меньше 15 минут между постами."""
-    count = random.randint(1, 3)
-    candidates = list(range(2, 59))
-    random.shuffle(candidates)
-    plan = []
-    for m in candidates:
-        if all(abs(m - p) >= 15 for p in plan):
-            plan.append(m)
-            if len(plan) == count:
-                break
-    if not plan:
-        plan = [random.randint(2, 58)]
-    return sorted(plan)
-
-
-def load_quotes():
-    rows = []
-    with open(CSV_PATH, encoding="utf-8-sig", newline="") as f:
-        for row in csv.reader(f, delimiter=";"):
-            if not row or not any(x.strip() for x in row):
-                continue
-            while len(row) < 3:
-                row.append("")
-            rows.append([c.strip() for c in row[:3]])
-    return rows
-
-
-def img_url(path):
-    if not path:
+        return subprocess.run(["git"] + args, capture_output=True, text=True, timeout=120, env=env)
+    except subprocess.TimeoutExpired:
+        log("  git: таймаут команды " + " ".join(args))
         return None
+
+def tg_call(method, payload, timeout=30):
+    url = "https://api.telegram.org/bot{}/{}".format(TOKEN, method)
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+def tg_send(method, payload):
+    """Отправка с двумя попытками и таймаутом."""
+    last = ""
+    for attempt in (1, 2):
+        try:
+            r = tg_call(method, payload)
+            if r.get("ok"):
+                return True
+            last = "Telegram ответил ok=false: " + json.dumps(r.get("description", ""), ensure_ascii=False)
+        except Exception as e:
+            last = repr(e)
+        log("  ошибка отправки (попытка {}): {}".format(attempt, last))
+        if attempt == 1:
+            time.sleep(5)
+    log("  НЕ ОТПРАВЛЕНО: " + last)
+    return False
+
+def media_url(path):
     if path.startswith("http://") or path.startswith("https://"):
         return path
-    repo = os.environ.get("GITHUB_REPOSITORY", "")
-    if not repo:
-        return None
-    return f"https://raw.githubusercontent.com/{repo}/main/{path.lstrip('/')}"
+    return "https://raw.githubusercontent.com/{}/{}/{}".format(REPO, BRANCH, path)
 
-
-def build_caption(text, author):
-    text = (text or "").strip()
-    author = (author or "").strip()
-    if text and author:
-        return f"{text}\n\n— {author}"
+def caption_of(text, author):
+    cap = ""
     if text:
-        return text
+        cap = text
     if author:
-        return f"— {author}"
-    return ""
+        cap = (cap + "\n— " + author).strip() if cap else "— " + author
+    return cap.strip()
 
+def send_row(text, author, media):
+    cap = caption_of(text, author)
+    if cap and len(cap) > 1000:
+        cap = cap[:997] + "..."
+    if not media:
+        if not cap:
+            log("  строка пуста, пропускаю")
+            return True
+        return tg_send("sendMessage", {"chat_id": CHAT, "text": cap})
+    url = media_url(media)
+    low = media.lower()
+    if low.endswith(IMAGE_EXT):
+        payload = {"chat_id": CHAT, "photo": url}
+        if cap: payload["caption"] = cap
+        return tg_send("sendPhoto", payload)
+    if low.endswith(ANIM_EXT):
+        payload = {"chat_id": CHAT, "animation": url}
+        if cap: payload["caption"] = cap
+        return tg_send("sendAnimation", payload)
+    if low.endswith(VIDEO_EXT):
+        payload = {"chat_id": CHAT, "video": url, "supports_streaming": True}
+        if cap: payload["caption"] = cap
+        return tg_send("sendVideo", payload)
+    log("  неизвестный формат файла {}, отправлю как фото".format(media))
+    payload = {"chat_id": CHAT, "photo": url}
+    if cap: payload["caption"] = cap
+    return tg_send("sendPhoto", payload)
 
-def send(row):
-    text, author, img = row
-    caption = build_caption(text, author)
-    url = img_url(img)
+def read_rows():
+    rows = []
     try:
-        if url:
-            data = {"chat_id": CHAT, "photo": url}
-            if caption:
-                data["caption"] = caption
-            r = requests.post(f"{API}/sendPhoto", data=data, timeout=30)
-        else:
-            r = requests.post(f"{API}/sendMessage",
-                              data={"chat_id": CHAT, "text": caption}, timeout=30)
-        ok = r.json().get("ok", False)
-        if not ok:
-            log("Telegram ответил ошибкой:", r.text[:300])
-        return ok
-    except Exception as e:
-        log("Ошибка отправки:", repr(e))
-        return False
+        with open("quotes.csv", encoding="utf-8-sig") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                p = line.split(";")
+                text = p[0].strip() if len(p) > 0 else ""
+                author = p[1].strip() if len(p) > 1 else ""
+                media = p[2].strip() if len(p) > 2 else ""
+                rows.append((text, author, media))
+    except FileNotFoundError:
+        log("ФАЙЛ quotes.csv НЕ НАЙДЕН — проверка без постинга")
+    return rows
 
+def load_state():
+    try:
+        with open("state.json", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {"idx": 0, "sent": 0, "plan": [], "plan_hour": -1}
 
-# ---------------- git ----------------
-def run_git(cmd):
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
-    return subprocess.run(cmd, timeout=120, env=env,
-                          capture_output=True, text=True)
+def save_state(st):
+    with open("state.json", "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=2)
+    git(["add", "state.json"])
+    git(["commit", "-m", "state update"])
+    r = git(["push", "origin", "HEAD:main"])
+    ok = r is not None and r.returncode == 0
+    log("Состояние сохранено и запушено" + ("" if ok else " (push не удался, повторим в следующей проверке)"))
 
+def make_plan():
+    n = random.randint(1, 3)
+    mins = []
+    tries = 0
+    while len(mins) < n and tries < 200:
+        tries += 1
+        m = random.randint(0, 59)
+        if all(abs(m - x) >= 15 for x in mins):
+            mins.append(m)
+    return sorted(mins)
 
-def save_state_and_commit(state):
-    with open(STATE_PATH, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
-    pull = run_git(["git", "pull", "--rebase", "--autostash", "origin", "main"])
-    if pull.returncode != 0:
-        log("git pull не прошёл (продолжаю):", (pull.stderr or "")[-200:])
-    run_git(["git", "add", STATE_PATH])
-    commit = run_git(["git", "-c", "user.name=quote-bot",
-                      "-c", "user.email=actions@users.noreply.github.com",
-                      "commit", "-m", "chore: state update [skip ci]"])
-    if commit.returncode != 0:
-        log("Состояние сохранено, коммитить нечего (без изменений).")
-        return
-    push = run_git(["git", "push", "origin", "HEAD:main"])
-    if push.returncode == 0:
-        log("Состояние сохранено и запушено.")
-    else:
-        log("git push ошибка:", (push.stderr or "")[-300:])
-
-
-# ---------------- main ----------------
 def main():
-    log("Секреты: BOT_TOKEN", "есть" if TOKEN else "НЕТ" + ",",
-        "CHANNEL_ID", "есть" if CHAT else "НЕТ")
     if not TOKEN or not CHAT:
-        log("Нет секретов — выходим.")
+        log("ОШИБКА: секреты BOT_TOKEN/CHANNEL_ID не заданы")
         return
-    quotes = load_quotes()
-    log(f"Загружено цитат: {len(quotes)}")
-    if not quotes:
-        log("quotes.csv пуст — нечего постить.")
-        return
-    state = load_state()
-    if state["idx"] >= len(quotes):
-        log(f"Все {len(quotes)} цитат уже отправлены (idx={state['idx']}) — постов не будет.")
+    for check in range(1, 5):
+        now = msk_now()
+        log("--- проверка {}/4, время {} МСК ---".format(check, now.strftime("%H:%M:%S")))
+        log("Секреты: BOT_TOKEN есть, CHANNEL_ID есть")
+        try:
+            st = load_state()
+        except Exception as e:
+            log("не смог прочитать state.json: " + repr(e))
+            st = {"idx": 0, "sent": 0, "plan": [], "plan_hour": -1}
 
-    for i in range(1, CHECKS + 1):
-        now = now_msk()
-        log(f"--- проверка {i}/{CHECKS}, время {now:%H:%M:%S} МСК ---")
-        h = now.hour
-        if state.get("hour") != h:
-            state["hour"] = h
-            state["plan"] = make_plan()
-            state["sent"] = []
-            log(f"Новый час: план минут {state['plan']}")
-        due = [m for m in state.get("plan", [])
-               if m <= now.minute and m not in state["sent"]]
-        for m in due:
-            if state["idx"] >= len(quotes):
-                break
-            row = quotes[state["idx"]]
-            has_img = bool(img_url(row[2]))
-            log(f"Пост по плану ({m:02d} мин): строка {state['idx'] + 1}, "
-                f"фото: {'да' if has_img else 'нет'}")
-            if send(row):
-                state["idx"] += 1
-                state["sent"].append(m)
-                log(f"Отправлено: строка {state['idx']}")
-            else:
-                log("Не удалось отправить — попробует следующий прогон.")
-                break
-        save_state_and_commit(state)
-        if i < CHECKS:
-            log("Пауза 5 минут.")
-            time.sleep(INTERVAL)
-    log("Прогон завершён штатно.")
+        if st.get("plan_hour") != now.hour or not st.get("plan"):
+            st["plan"] = make_plan()
+            st["plan_hour"] = now.hour
+            st["sent"] = 0
+            log("Новый час: план минут {}".format(st["plan"]))
+        else:
+            log("План часа {}: {}".format(st["plan_hour"], st["plan"]))
 
+        rows = read_rows()
+        if rows:
+            while st.get("sent", 0) < len(st["plan"]):
+                m = st["plan"][st["sent"]]
+                if now.minute < m:
+                    log("Пауза: ждём {}-й минуты".format(m))
+                    break
+                idx = st.get("idx", 0) % len(rows)
+                text, author, media = rows[idx]
+                kind = "текст" if not media else ("фото: " + media if media.lower().endswith(IMAGE_EXT + ANIM_EXT) else "видео: " + media)
+                log("Пост по плану ({} мин): строка {}, {}".format(m, idx + 1, kind))
+                if send_row(text, author, media):
+                    st["idx"] = st.get("idx", 0) + 1
+                    st["sent"] = st.get("sent", 0) + 1
+                    log("Отправлено: строка {}".format(idx + 1))
+                    save_state(st)
+                else:
+                    log("  не удалось отправить — подожду следующей проверки")
+                    break
+        else:
+            log("Пауза: ждём конца проверки")
 
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        log("Непредвиденная ошибка (прогон завершён без падения):", repr(e))
+        if check < 4:
+            time.sleep(300)
+    log("Прогон завершён штатно")
+
+try:
+    main()
+except Exception as e:
+    log("НЕШТАТНАЯ СИТУАЦИЯ (прогон продолжит цепочку): " + repr(e))
