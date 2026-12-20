@@ -1,10 +1,11 @@
 {
   "idx": 3,
-  "plan_hour": 13,
+  "plan_hour": 14,
   "plan_minutes": [
-    18,
-    35
+    2,
+    28,
+    59
   ],
-  "sent": 2,
+  "sent": 0,
   "last_post": "2026-12-20T13:46:46+03:00"
 }
