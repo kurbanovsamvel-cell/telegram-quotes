@@ -5,7 +5,7 @@ checked, including at the persistence boundary. Nothing here submits messages.
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import copy
 import json
 from pathlib import Path
@@ -15,7 +15,10 @@ from zoneinfo import ZoneInfo
 
 from .content import content_digest, validate_catalog
 
+from . import schedule_rules as rules
+
 SCHEMA_VERSION = 1
+SCHEDULE_SCHEMA_VERSION = 2
 MAX_ATTEMPTS = 3  # proposed conservative bound; production policy not activated
 MSK = ZoneInfo("Europe/Moscow")
 HEX40 = re.compile(r"[0-9a-f]{40}")
@@ -28,6 +31,9 @@ QUARANTINE_REASONS = frozenset({"media_invalid", "content_invalid", "permanent_r
 COMMON = frozenset({"revision", "action", "at", "cycle_id", "run_id"})
 ACTION_FIELDS = {
     "plan": {"slot_id", "planned_at"},
+    "upgrade_schedule": {"owner_approved"},
+    "schedule_day": {"date", "profile", "seed", "assignments"},
+    "reserve_scheduled": {"slot_id", "attempt_id", "post_id", "content_commit", "content_digest", "assignment"},
     "reserve": {"slot_id", "attempt_id", "post_id", "content_commit", "content_digest"},
     "confirm": {"slot_id", "attempt_id", "message_id", "confirmed_at"},
     "reject": {"slot_id", "attempt_id", "reason", "retry_after"},
@@ -191,6 +197,97 @@ def _refresh(state):
     state["last_confirmed_at"] = None if latest is None else _utc(latest)
 
 
+ASSIGNMENT_FIELDS = frozenset({"slot_id", "planned_at", "post_id", "content_commit",
+    "content_digest", "base_digest", "variant_id", "variant_type", "variant_digest",
+    "media_sha256", "cta_planned", "payload_digest"})
+
+
+def _apply_schedule_day(state, event, at, cycle_id):
+    profile = event["profile"]
+    try:
+        rules.validate_profile(profile)
+    except rules.ScheduleError:
+        _fail("invalid scheduler profile")
+    if (_blocked(state) or event["date"] != rules.local_day(at)
+            or type(event["seed"]) is not int or not 0 <= event["seed"] < 2**63
+            or any(e["action"] == "schedule_day" and e["date"] == event["date"]
+                   for e in state["journal"])):
+        _fail("invalid or already persisted schedule day")
+    assignments = event["assignments"]
+    if type(assignments) is not list or len(assignments) > profile["daily_limit"]:
+        _fail("invalid day schedule size")
+    # Plan within remaining daily quotas, including previously confirmed v1 slots.
+    counts = rules.confirmed_counts(state, at)
+    if len(assignments) + counts["total"] > profile["daily_limit"]:
+        _fail("daily plan exceeds remaining quota")
+    post_ids = {slot["post_id"] for slot in state["plan_slots"] if slot["cycle_id"] == cycle_id}
+    slot_ids = {slot["slot_id"] for slot in state["plan_slots"]}
+    times = {_at(slot["planned_at"]) for slot in state["plan_slots"]}
+    hours = {}
+    variant_ids = set()
+    kinds = {"card": counts["card"], "video": counts["video"]}
+    previous = None
+    for assignment in assignments:
+        if type(assignment) is not dict or set(assignment) != ASSIGNMENT_FIELDS:
+            _fail("invalid scheduled assignment")
+        slot_id = _uuid(assignment["slot_id"])
+        post_id = _uuid(assignment["post_id"])
+        variant_id = _uuid(assignment["variant_id"])
+        if variant_id in variant_ids:
+            _fail("duplicate scheduled variant ID")
+        variant_ids.add(variant_id)
+        _pin(assignment)
+        for key in ("base_digest", "variant_digest", "payload_digest"):
+            _sha(assignment[key], HEX64)
+        kind = _enum(assignment["variant_type"], {"plain", "card", "video"})
+        if kind == "plain":
+            if assignment["media_sha256"] is not None:
+                _fail("plain variant has media")
+        else:
+            _sha(assignment["media_sha256"], HEX64)
+            kinds[kind] += 1
+        if type(assignment["cta_planned"]) is not bool:
+            _fail("invalid scheduled CTA")
+        due = _at(assignment["planned_at"])
+        if (due < at or rules.local_day(due) != event["date"] or not rules.allowed(profile, due)
+                or slot_id in slot_ids or post_id in post_ids or due in times
+                or any(abs(due - other) < timedelta(seconds=profile["planned_interval_seconds"])
+                       for other in times)
+                or previous is not None and due - previous < timedelta(seconds=profile["planned_interval_seconds"])):
+            _fail("invalid, duplicate or overlapping planned slot")
+        hour = rules.local_hour(due)
+        hours[hour] = hours.get(hour, 0) + 1
+        if hours[hour] + rules.confirmed_counts(state, due)["hour"] > profile["max_per_hour"]:
+            _fail("hourly plan exceeds quota")
+        if (kinds["card"] > profile["max_branded_cards_per_day"]
+                and kind == "card" or kinds["video"] > profile["max_branded_videos_per_day"]
+                and kind == "video"):
+            _fail("branded day plan exceeds quota")
+        previous = due
+        post_ids.add(post_id)
+        slot_ids.add(slot_id)
+        times.add(due)
+        state["plan_slots"].append({"slot_id": slot_id, "cycle_id": cycle_id,
+            "planned_at": assignment["planned_at"], "status": "planned",
+            **_pin(assignment), "attempts": [], "assignment": copy.deepcopy(assignment),
+            "date": event["date"], "profile": copy.deepcopy(profile)})
+
+
+def upgrade_schedule(state, *, owner_approved, at, run_id):
+    """Explicit append-only upgrade; no automatic migration or reset."""
+    return _append(state, "upgrade_schedule", at, run_id, owner_approved=owner_approved)
+
+
+def schedule_day(state, *, date, profile, seed, assignments, at, run_id):
+    return _append(state, "schedule_day", at, run_id, date=date, profile=profile,
+                   seed=seed, assignments=assignments)
+
+
+def reserve_scheduled(state, *, assignment, slot_id, attempt_id, at, run_id):
+    return _append(state, "reserve_scheduled", at, run_id, slot_id=slot_id,
+                   attempt_id=attempt_id, **_pin(assignment), assignment=assignment)
+
+
 def _apply(state, event):
     if not isinstance(event, dict) or not isinstance(event.get("action"), str):
         _fail("invalid event")
@@ -206,11 +303,20 @@ def _apply(state, event):
     cycle_id = _uuid(event["cycle_id"])
     if action != "new_cycle" and cycle_id != state["cycle_id"]:
         _fail("event on inactive cycle")
-    if action.startswith("reconcile_") or action == "new_cycle":
+    if action.startswith("reconcile_") or action in {"new_cycle", "upgrade_schedule"}:
         if event["owner_approved"] is not True:
             _fail("explicit owner approval required")
 
-    if action == "new_cycle":
+    if action == "upgrade_schedule":
+        if state["schema_version"] != SCHEMA_VERSION or _blocked(state) or any(
+                slot["status"] in {"planned", "rejected"} for slot in state["plan_slots"]):
+            _fail("upgrade requires closed v1 slots and explicit approval")
+        state["schema_version"] = SCHEDULE_SCHEMA_VERSION
+    elif action == "schedule_day":
+        if state["schema_version"] != SCHEDULE_SCHEMA_VERSION:
+            _fail("scheduler state upgrade required")
+        _apply_schedule_day(state, event, at, cycle_id)
+    elif action == "new_cycle":
         if _blocked(state) or any(slot["status"] in {"planned", "rejected"}
                                   for slot in state["plan_slots"]
                                   if slot["cycle_id"] == state["cycle_id"]):
@@ -220,6 +326,8 @@ def _apply(state, event):
             _fail("cycle ID already used")
         state["cycle_id"] = cycle_id
     elif action == "plan":
+        if state["schema_version"] != SCHEMA_VERSION:
+            _fail("legacy planning disabled in v2")
         slot_id = _uuid(event["slot_id"])
         planned_at = _at(event["planned_at"])
         if planned_at < at:
@@ -234,7 +342,17 @@ def _apply(state, event):
                                     "attempts": []})
     else:
         slot = _slot(state, event["slot_id"])
-        if action == "reserve":
+        if action in {"reserve", "reserve_scheduled"}:
+            scheduled = state["schema_version"] == SCHEDULE_SCHEMA_VERSION
+            if scheduled != (action == "reserve_scheduled"):
+                _fail("reservation requires matching schema")
+            if scheduled:
+                if ("assignment" not in slot or _json(event["assignment"]) != _json(slot["assignment"])):
+                    _fail("cannot replace scheduled assignment")
+                try:
+                    rules.reservation_allowed(state, slot, at)
+                except rules.ScheduleError:
+                    _fail("scheduled reservation outside safe profile")
             if _blocked(state):
                 _fail("unresolved reservation/unknown blocks all new reservations")
             if at < _at(slot["planned_at"]) or slot["status"] not in {"planned", "rejected"}:
@@ -255,6 +373,8 @@ def _apply(state, event):
                                      "status": "reserved", "resolved_at": None, "message_id": None,
                                      "confirmed_at": None, "reason": None, "retry_after": None,
                                      "resolution": None})
+            if scheduled:
+                slot["attempts"][-1]["assignment"] = copy.deepcopy(slot["assignment"])
             slot["status"] = "reserved"
         elif action in {"confirm", "reconcile_confirmed"}:
             manual = action == "reconcile_confirmed"
@@ -306,7 +426,7 @@ def _apply(state, event):
 def validate_state(state) -> None:
     if not isinstance(state, dict) or set(state) != ROOT_FIELDS:
         _fail("invalid state root fields")
-    if type(state["schema_version"]) is not int or state["schema_version"] != SCHEMA_VERSION:
+    if type(state["schema_version"]) is not int or state["schema_version"] not in (SCHEMA_VERSION, SCHEDULE_SCHEMA_VERSION):
         _fail("unsupported state schema_version")
     if type(state["revision"]) is not int or not isinstance(state["journal"], list):
         _fail("invalid revision/journal")

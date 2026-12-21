@@ -67,26 +67,44 @@ class PublisherService:
         return result
 
     def send_once(self, catalog: dict, repo_root: Path, *, slot_id: str, attempt_id: str,
-                  post_id: str, content_commit: str, run_id: str, cta_planned: bool) -> Outcome:
+                  post_id: str, content_commit: str, run_id: str, cta_planned: bool,
+                  schedule_assignment: dict | None = None) -> Outcome:
         # Everything through CAS acknowledgement must succeed before sending.
         try:
             catalog = copy.deepcopy(catalog)
             snapshot = _verified(self._store.read())
             if system_failure_blocked(snapshot.state):
                 raise PublishError("publisher blocked by configuration failure")
+            prepared = self._client.prepare(catalog, repo_root, post_id=post_id,
+                                            cta_planned=cta_planned)
+            # Fresh UTC read after all payload/bytes preparation, immediately
+            # before building candidate and attempting CAS.
             current_time = self._now()
             for event in snapshot.state["journal"]:
                 if event["action"] == "reject" and event["reason"] == "rate_limited":
                     deadline = datetime.fromisoformat(event["retry_after"][:-1] + "+00:00")
                     if current_time < deadline:
                         raise PublishError("publisher rate limited")
-            prepared = self._client.prepare(catalog, repo_root, post_id=post_id,
-                                            cta_planned=cta_planned)
             now = self._ts(current_time)
-            candidate = state.reserve_catalog_post(snapshot.state, catalog, repo_root,
-                                                   slot_id=slot_id, attempt_id=attempt_id,
-                                                   post_id=post_id, content_commit=content_commit,
-                                                   at=now, run_id=run_id)
+            if schedule_assignment is None:
+                candidate = state.reserve_catalog_post(snapshot.state, catalog, repo_root,
+                                                       slot_id=slot_id, attempt_id=attempt_id,
+                                                       post_id=post_id, content_commit=content_commit,
+                                                       at=now, run_id=run_id)
+            else:
+                assignment = copy.deepcopy(schedule_assignment)
+                if (assignment["slot_id"] != slot_id or assignment["post_id"] != post_id
+                        or assignment["content_commit"] != content_commit
+                        or assignment["content_digest"] != prepared.digest
+                        or assignment["media_sha256"] != prepared.media_sha256
+                        or assignment["payload_digest"] != prepared.payload_digest
+                        or assignment["cta_planned"] is not prepared.cta_planned
+                        or prepared.method != {"plain": "sendMessage", "card": "sendPhoto",
+                                               "video": "sendVideo"}[assignment["variant_type"]]):
+                    raise PublishError("prepared payload does not match scheduled assignment")
+                candidate = state.reserve_scheduled(snapshot.state, assignment=assignment,
+                                                     slot_id=slot_id, attempt_id=attempt_id,
+                                                     at=now, run_id=run_id)
             event = candidate["journal"][-1]
             if event["post_id"] != prepared.post_id or event["content_digest"] != prepared.digest:
                 raise PublishError("prepared content does not match reservation")
@@ -96,6 +114,14 @@ class PublisherService:
 
         # A crash (including process termination) leaves reserved; no resumption.
         try:
+            if schedule_assignment is not None:
+                # A slow CAS may consume the allowed window. Never send late;
+                # leave the durable reservation for manual reconciliation.
+                from . import schedule_rules
+                after_cas = self._now()
+                scheduled_slot = next(s for s in snapshot.state["plan_slots"]
+                                      if s["slot_id"] == slot_id)
+                schedule_rules.reservation_allowed(snapshot.state, scheduled_slot, after_cas)
             outcome = self._client.send(prepared)
             received = self._now()
             at = self._ts(received)

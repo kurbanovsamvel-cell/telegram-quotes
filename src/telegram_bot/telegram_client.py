@@ -63,6 +63,9 @@ class PreparedPost:
     body: bytes
     post_id: str
     digest: str
+    media_sha256: str | None
+    payload_digest: str
+    cta_planned: bool
     _binding: object = field(compare=False)
 
     def __repr__(self):
@@ -141,6 +144,64 @@ def _multipart(target, caption, field_name, suffix, data):
     return "multipart/form-data; boundary=" + boundary.decode("ascii"), b"".join(parts)
 
 
+@dataclass(frozen=True, repr=False)
+class Publication:
+    """Target-independent exact payload, with bytes bound to the digest."""
+    method: str
+    kind: str
+    text: str
+    suffix: str | None
+    data: bytes | None
+    post_id: str
+    digest: str
+    media_sha256: str | None
+    payload_digest: str
+    cta_planned: bool
+
+    def __repr__(self):
+        return "Publication(<redacted>)"
+
+
+def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
+                        cta_planned: bool) -> Publication:
+    """Pure local payload preflight: no client, secrets, or transport needed."""
+    try:
+        if type(cta_planned) is not bool:
+            raise ClientError("CTA requires an explicit plan decision")
+        content.validate_catalog(catalog, repo_root)
+        post = next((p for p in catalog["posts"]
+                     if p["id"] == post_id and p["status"] == "approved"), None)
+        if post is None:
+            raise ClientError("post not approved")
+        kind = post["type"]
+        text = content.render_text(post)
+        limit = content.TEXT_LIMIT if kind == "text" else content.CAPTION_LIMIT
+        if content.utf16_units(text) > limit:
+            raise ClientError("rendered text exceeds limit")
+        if cta_planned and post["text"] and post["cta_policy"] == "inherit" and not _LINK.search(text):
+            extended = text + "\n\n" + CTA_TEXT
+            if content.utf16_units(extended) <= limit:
+                text = extended
+        suffix, data, media_sha = None, None, None
+        if kind == "text":
+            if not text.strip():
+                raise ClientError("empty text")
+        else:
+            suffix, data = _media_bytes(post, repo_root)
+            media_sha = hashlib.sha256(data).hexdigest()
+        # Hash semantic bytes of exact rendered request without chat_id/token;
+        # multipart framing is not semantic and would encode the target.
+        canonical = json.dumps({"method": METHODS[kind], "text": text,
+                                "media_sha256": media_sha, "cta_planned": cta_planned,
+                                "suffix": suffix}, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return Publication(METHODS[kind], kind, text, suffix, data, post_id,
+                           content.content_digest(post), media_sha,
+                           hashlib.sha256(canonical).hexdigest(), cta_planned)
+    except Exception:
+        raise ClientError("post preparation failed") from None
+
+
 class TelegramClient:
     """Explicit credentials and injected transport; no environment or IO on init."""
 
@@ -161,35 +222,19 @@ class TelegramClient:
                 cta_planned: bool) -> PreparedPost:
         """Prepare exact immutable request body before reservation; no transport."""
         try:
-            if type(cta_planned) is not bool:
-                raise ClientError("CTA requires an explicit plan decision")
-            content.validate_catalog(catalog, repo_root)
-            post = next((p for p in catalog["posts"]
-                         if p["id"] == post_id and p["status"] == "approved"), None)
-            if post is None:
-                raise ClientError("post not approved")
-            kind = post["type"]
-            text = content.render_text(post)
-            limit = content.TEXT_LIMIT if kind == "text" else content.CAPTION_LIMIT
-            if content.utf16_units(text) > limit:
-                raise ClientError("rendered text exceeds limit")
-            if cta_planned and post["text"] and post["cta_policy"] == "inherit" and not _LINK.search(text):
-                extended = text + "\n\n" + CTA_TEXT
-                if content.utf16_units(extended) <= limit:
-                    text = extended
-            if kind == "text":
-                if not text.strip():
-                    raise ClientError("empty text")
+            publication = prepare_publication(catalog, repo_root, post_id=post_id,
+                                              cta_planned=cta_planned)
+            if publication.kind == "text":
                 content_type = "application/json"
-                body = json.dumps({"chat_id": self._target, "text": text},
+                body = json.dumps({"chat_id": self._target, "text": publication.text},
                                   ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
             else:
-                suffix, data = _media_bytes(post, repo_root)
-                content_type, body = _multipart(self._target, text, kind, suffix, data)
-            return PreparedPost(METHODS[kind], content_type, body, post_id,
-                                content.content_digest(post), self._binding)
+                content_type, body = _multipart(self._target, publication.text, publication.kind,
+                                                publication.suffix, publication.data)
+            return PreparedPost(publication.method, content_type, body, publication.post_id,
+                                publication.digest, publication.media_sha256,
+                                publication.payload_digest, publication.cta_planned, self._binding)
         except Exception:
-            # Even errors from filesystem/catalog adapters may contain raw data.
             raise ClientError("post preparation failed") from None
 
     def send(self, prepared: PreparedPost) -> Outcome:
