@@ -110,7 +110,7 @@ def main(argv=None) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="default: validate, no writes")
     mode.add_argument("--write", action="store_true", help="explicitly create a new local file")
-    parser.add_argument("--source", type=Path, default=ROOT / "quotes.csv")
+    parser.add_argument("--source", type=Path, default=ROOT / "tests/fixtures/legacy-quotes.csv")
     parser.add_argument("--repo-root", type=Path, default=ROOT)
     parser.add_argument("--output", type=Path, default=ROOT / "content/posts.json")
     parser.add_argument("--expected-sha256", default=EXPECTED_SHA256)
