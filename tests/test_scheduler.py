@@ -16,7 +16,7 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
-from telegram_bot import content, state
+from telegram_bot import content, state, scheduler as scheduler_module
 from telegram_bot.scheduler import Scheduler, build_day_plan, ScheduleError, profile_defaults
 from telegram_bot import schedule_rules as rules
 from telegram_bot.service import PublisherService, PublishError
@@ -116,6 +116,64 @@ class Fixture(unittest.TestCase):
 
 
 class PlanTests(Fixture):
+    def test_captionless_media_exact_payload_and_plain_text_unchanged(self):
+        self.profile["cta_percent"] = 100
+        for post in self.catalog["posts"]:
+            post["author"] = "Автор"
+            post["cta_policy"] = "inherit"
+        before = copy.deepcopy(self.catalog)
+        current = self.plan()
+        client = TelegramClient(token=TOKEN, target=TARGET, transport=self.transport)
+        kinds = set()
+        for slot in current["plan_slots"]:
+            a = slot["assignment"]
+            kinds.add(a["variant_type"])
+            effective = scheduler_module._verify_assignment(slot, self.catalog,
+                        self.variants, self.root, COMMIT)
+            prepared = client.prepare(effective, self.root, post_id=a["post_id"],
+                                      cta_planned=a["cta_planned"])
+            self.assertEqual(prepared.payload_digest, a["payload_digest"])
+            post = next(p for p in before["posts"] if p["id"] == a["post_id"])
+            self.assertEqual(a["base_digest"], content.content_digest(post))
+            if a["variant_type"] == "plain":
+                self.assertIn(post["text"], json.loads(prepared.body)["text"])
+                self.assertIn("– Автор", json.loads(prepared.body)["text"])
+                self.assertTrue(a["cta_planned"])
+            else:
+                self.assertFalse(a["cta_planned"])
+                self.assertNotIn(b'name="caption"', prepared.body)
+                self.assertNotIn(post["text"].encode(), prepared.body)
+                self.assertNotIn("Автор".encode(), prepared.body)
+                self.assertIn(b'name="'+(b'photo' if a["variant_type"] == "card" else b'video')+b'"', prepared.body)
+        self.assertEqual(kinds, {"plain", "card", "video"})
+        self.assertEqual(before, self.catalog)
+        self.assertFalse(self.transport.calls)
+
+    def test_legacy_caption_reconstructs_only_historical_exact_assignment(self):
+        original = scheduler_module._assignment
+        self.profile["cta_percent"] = 100
+        def old(*args, **kwargs):
+            return original(*args, **kwargs, legacy_caption=True)
+        with patch.object(scheduler_module, "_assignment", old):
+            prior = self.plan()
+            future = self.plan(at=BASE + timedelta(days=2))
+        client = TelegramClient(token=TOKEN, target=TARGET, transport=self.transport)
+        slot = next(s for s in prior["plan_slots"] if s["assignment"]["variant_type"] == "card")
+        a = slot["assignment"]
+        effective = scheduler_module._verify_assignment(slot, self.catalog, self.variants,
+                                                        self.root, COMMIT)
+        prepared = client.prepare(effective, self.root, post_id=a["post_id"], cta_planned=a["cta_planned"])
+        self.assertIn(b'name="caption"', prepared.body)
+        self.assertEqual(prepared.payload_digest, a["payload_digest"])
+        tampered = copy.deepcopy(slot)
+        tampered["assignment"]["payload_digest"] = "b"*64
+        with self.assertRaises(ScheduleError):
+            scheduler_module._verify_assignment(tampered, self.catalog, self.variants, self.root, COMMIT)
+        late = next(s for s in future["plan_slots"] if s["assignment"]["variant_type"] == "card")
+        with self.assertRaises(ScheduleError):
+            scheduler_module._verify_assignment(late, self.catalog, self.variants, self.root, COMMIT)
+        self.assertFalse(self.transport.calls)
+
     def test_explicit_v2_roundtrip_and_v1_bypass_denied(self):
         self.assertEqual(self.genesis["schema_version"], 1)
         self.assertEqual(self.upgraded["schema_version"], 2)

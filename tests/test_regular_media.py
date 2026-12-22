@@ -43,6 +43,8 @@ class MediaTests(TestCase):
         self.requests=[]
         def send(req):
             self.requests.append(req.url.rsplit("/",1)[1])
+            if self.requests[-1] in ("sendPhoto", "sendVideo"):
+                self.assertNotIn(b'name="caption"', req.body)
             return self.transport.send(req)
         self.client=tg.TelegramClient(token="1:"+"fixture_only_"*3,target=-123,
                     transport=live.ApprovedTransport(type("T",(),{"send":lambda _,r:send(r)})()))
