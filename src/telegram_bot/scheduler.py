@@ -95,7 +95,12 @@ def _plain_id(post_id):
     return str(uuid5(UUID(post_id), "TASK-004/plain"))
 
 
-def _materialize(post, variant):
+# The 23 Dec 2026 production plan was already committed with captioned media.
+# Its immutable digests must remain replayable; no later day accepts that format.
+_LAST_CAPTIONED_PLAN_DAY = "2026-12-23"
+
+
+def _materialize(post, variant, *, legacy_caption=False):
     if post["type"] != "text" or post["status"] != "approved":
         raise ScheduleError("scheduler requires an approved base text post")
     effective = copy.deepcopy(post)
@@ -106,12 +111,20 @@ def _materialize(post, variant):
         kind, variant_id = variant["variant_type"], variant["variant_id"]
         effective["type"] = {"card": "photo", "video": "video"}[kind]
         effective["media"] = variant["media"]
+        if not legacy_caption:
+            # The quote is already on the editorially approved media. Keep the
+            # original base post/ID/digest for deduplication; alter only delivery.
+            effective.update(text="", author=None, cta_policy="never")
         variant_digest = _digest(variant)
     return {"schema_version": 1, "posts": [effective]}, kind, variant_id, variant_digest
 
 
-def _assignment(post, variant, root, *, content_commit, cta, slot_id, due):
-    effective, kind, variant_id, variant_digest = _materialize(post, variant)
+def _assignment(post, variant, root, *, content_commit, cta, slot_id, due,
+                legacy_caption=False):
+    effective, kind, variant_id, variant_digest = _materialize(post, variant,
+                                                             legacy_caption=legacy_caption)
+    if variant is not None and not legacy_caption:
+        cta = False
     prepared = prepare_publication(effective, root, post_id=post["id"], cta_planned=cta)
     if variant is not None and prepared.media_sha256 != variant["media_sha256"]:
         raise ScheduleError("media bytes do not match approved variant hash")
@@ -222,12 +235,19 @@ def _verify_assignment(slot, catalog, variants, repo_root, content_commit):
                         if v["variant_id"] == assignment["variant_id"]), None)
         if variant is None:
             raise ScheduleError("scheduled variant no longer approved")
-    actual = _assignment(post, variant, repo_root, content_commit=content_commit,
-                         cta=assignment["cta_planned"], slot_id=slot["slot_id"],
-                         due=rules.parse_at(slot["planned_at"]))
-    if actual != assignment:
-        raise ScheduleError("scheduled payload or metadata changed")
-    return _materialize(post, variant)[0]
+    due = rules.parse_at(slot["planned_at"])
+    args = dict(content_commit=content_commit, cta=assignment["cta_planned"],
+                slot_id=slot["slot_id"], due=due)
+    actual = _assignment(post, variant, repo_root, **args)
+    if actual == assignment:
+        return _materialize(post, variant)[0]
+    # Compatibility only for already-persisted historical plans, and only if
+    # every field (including exact payload and media digests) matches the old
+    # algorithm. Never rewrite a plan or relax the reservation check.
+    if (variant is not None and rules.local_day(due) <= _LAST_CAPTIONED_PLAN_DAY
+            and _assignment(post, variant, repo_root, **args, legacy_caption=True) == assignment):
+        return _materialize(post, variant, legacy_caption=True)[0]
+    raise ScheduleError("scheduled payload or metadata changed")
 
 
 @dataclass(frozen=True)
