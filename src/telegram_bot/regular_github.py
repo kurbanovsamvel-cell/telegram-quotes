@@ -1,0 +1,254 @@
+"""TASK-023 fixed-scope GitHub CAS and daily approved content reader.
+Injected GraphQL executor only, no credential acquisition, network factory,
+branch creation or live activation. Ready witness pins exact state commit and
+full checkpoint digest. Any uncertainty is HOLD, never automatic repair.
+"""
+from __future__ import annotations
+
+import base64
+import re
+from dataclasses import dataclass
+from . import remote_state as remote, regular_checkpoint as cp, regular_text as rt
+from . import sharded_git_journal as journal
+from .state_store import Snapshot, StateStoreError, StateConflict
+
+STATE="bot-state"
+WITNESS="bot-witness"
+CONTENT="bot-content"
+ANCHOR="regular/anchor.json"
+APPROVAL="approval.json"
+CSV="quotes.csv"
+MAX_CHANGES=102
+HEADLINE="Append regular publication checkpoint"
+PREFIX={"owner":remote.OWNER,"name":remote.REPO}
+HEAD_QUERY="""query RegularHead($owner:String!,$name:String!,$ref:String!) {
+ repository(owner:$owner,name:$name) { nameWithOwner ref(qualifiedName:$ref) {
+ name prefix target { __typename ... on Commit { oid repository { nameWithOwner } } } } } }"""
+BLOB_QUERY="""query RegularBlob($owner:String!,$name:String!,$expression:String!) {
+ repository(owner:$owner,name:$name) { nameWithOwner object(expression:$expression) {
+ __typename ... on Blob { oid byteSize isBinary isTruncated text } } } }"""
+CAS=remote.CAS_MUTATION.replace("AppendPublicationState","AppendRegularCheckpoint")
+obj,sha,repo=remote._object,remote._sha,remote._repository
+require=cp.require
+
+def _path(path):
+    return type(path) is str and (path in {cp.CHECKPOINT,ANCHOR,CSV,APPROVAL} or
+        re.fullmatch(r"regular/(?:index/[0-9a-f]{2}|archive/\d{4}-\d{2}-\d{2})\.json",path) is not None)
+
+def _write_path(branch,path):
+    return path==ANCHOR if branch==WITNESS else branch==STATE and _path(path) and path not in {ANCHOR,CSV,APPROVAL}
+
+def _validate_anchor(raw):
+    a=journal._decode(raw,4096)
+    require(type(a) is dict and a.get("phase") in {"ready","pending"})
+    expected={"phase","commit","digest","revision"}
+    require(set(a)==(expected if a["phase"]=="ready" else expected|{"next_digest","next_revision"}))
+    sha(a["commit"]);cp.state._sha(a["digest"],cp.state.HEX64)
+    require(type(a["revision"]) is int and 4<=a["revision"]<=cp.MAX_GLOBAL_REVISION)
+    if a["phase"]=="pending":
+        cp.state._sha(a["next_digest"],cp.state.HEX64)
+        require(type(a["next_revision"]) is int and a["next_revision"]==a["revision"]+1)
+    return a
+
+def allowed(query,variables):
+    try:
+        if query==HEAD_QUERY:
+            return set(variables)==set(PREFIX)|{"ref"} and all(variables[k]==v for k,v in PREFIX.items()) and variables["ref"] in {"refs/heads/"+x for x in (STATE,WITNESS,CONTENT)}
+        if query==BLOB_QUERY:
+            if set(variables)!=set(PREFIX)|{"expression"} or any(variables[k]!=v for k,v in PREFIX.items()): return False
+            oid,path=variables["expression"].split(":",1);sha(oid)
+            return _path(path)
+        require(query==CAS)
+        v=obj(obj(variables,"input")["input"],"branch","expectedHeadOid","message","fileChanges")
+        branch=obj(v["branch"],"repositoryNameWithOwner","branchName")
+        require(branch["repositoryNameWithOwner"]==remote.REPOSITORY and branch["branchName"] in {STATE,WITNESS})
+        sha(v["expectedHeadOid"]);require(v["message"]=={"headline":HEADLINE})
+        items=obj(v["fileChanges"],"additions")["additions"]
+        require(type(items) is list and 1<=len(items)<=MAX_CHANGES)
+        paths=set();total=0
+        for item in items:
+            p,b=item.get("path"),item.get("contents")
+            obj(item,"path","contents")
+            require(_write_path(branch["branchName"],p) and p not in paths and type(b) is str and len(b)<=4*((cp.MAX_CHECKPOINT+2)//3))
+            raw=base64.b64decode(b,validate=True)
+            require(base64.b64encode(raw).decode()==b and 0<len(raw)<=cp.MAX_CHECKPOINT)
+            paths.add(p);total+=len(raw)
+            if p==ANCHOR: _validate_anchor(raw)
+            elif p==cp.CHECKPOINT or p.startswith("regular/archive/"): cp.decode(raw)
+            else:
+                ids=journal._decode(raw,cp.MAX_INDEX)
+                require(type(ids) is list and ids==sorted(set(ids)) and all(cp.index_path(cp.bucket(i))==p for i in ids))
+        require(total<=1_300_000)
+        return paths=={ANCHOR} if branch["branchName"]==WITNESS else cp.CHECKPOINT in paths
+    except Exception: return False
+
+class GitHubFiles:
+    def __init__(self,execute):
+        require(callable(execute));self._execute=execute
+
+    def _call(self,q,v,field):
+        require(allowed(q,v))
+        try:
+            r=self._execute(q,v)
+            require(type(r) is dict and set(r) in ({"data"},{"data","extensions"}))
+            return obj(r["data"],field)[field]
+        except Exception: raise StateStoreError("regular GitHub exchange uncertain; HOLD") from None
+
+    def _repository(self,q,v,field):
+        a=obj(self._call(q,v,"repository"),"nameWithOwner",field)
+        repo({"nameWithOwner":a["nameWithOwner"]});return a[field]
+
+    def head(self,branch):
+        r=obj(self._repository(HEAD_QUERY,{**PREFIX,"ref":"refs/heads/"+branch},"ref"),"name","prefix","target")
+        require(r["name"]==branch and r["prefix"]=="refs/heads/")
+        c=obj(r["target"],"__typename","oid","repository")
+        require(c["__typename"]=="Commit");repo(c["repository"]);return sha(c["oid"])
+
+    def blob(self,commit,path):
+        data=self._repository(BLOB_QUERY,{**PREFIX,"expression":sha(commit)+":"+path},"object")
+        if data is None: return None
+        b=obj(data,"__typename","oid","byteSize","isBinary","isTruncated","text")
+        require(b["__typename"]=="Blob" and b["isBinary"] is False and b["isTruncated"] is False and
+                type(b["text"]) is str and type(b["byteSize"]) is int and 0<b["byteSize"]<=cp.MAX_CHECKPOINT)
+        raw=b["text"].encode("utf-8")
+        require(len(raw)==b["byteSize"] and remote._object_oid(b"blob",raw)==sha(b["oid"]))
+        return raw
+
+    def cas(self,branch,before,additions):
+        v={"input":{"branch":{"repositoryNameWithOwner":remote.REPOSITORY,"branchName":branch},
+                    "expectedHeadOid":before,"message":{"headline":HEADLINE},
+                    "fileChanges":{"additions":[{"path":p,"contents":base64.b64encode(b).decode()} for p,b in sorted(additions.items())]}}}
+        c=obj(obj(self._call(CAS,v,"createCommitOnBranch"),"commit")["commit"],"oid","repository","parents")
+        repo(c["repository"]);oid=sha(c["oid"])
+        parents=remote._parents(c["parents"])
+        require(oid!=before and len(parents)==1 and obj(parents[0],"oid")["oid"]==before)
+        require(self.head(branch)==oid)
+        for p,b in additions.items(): require(self.blob(oid,p)==b)
+        require(self.head(branch)==oid)
+        return oid
+
+def _bundle_at(files,oid,day,root):
+    raw=files.blob(oid,CSV)
+    approval=journal._decode(files.blob(oid,APPROVAL),4096)
+    require(type(approval) is dict and set(approval)=={"format","day","csv_sha256","approved","text_only"})
+    require(type(approval["format"]) is int and approval["format"]==1 and approval["day"]==day and approval["approved"] is True and approval["text_only"] is True)
+    bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
+    bundle.catalog(root)
+    return bundle
+
+def approved_bundle(files,day,root):
+    """Owner-approved protected bot-content head is the trust boundary.
+    No approval inference from generated text, no fallback to previous day.
+    """
+    oid=files.head(CONTENT)
+    bundle=_bundle_at(files,oid,day,root)
+    require(files.head(CONTENT)==oid)
+    return bundle
+
+@dataclass(frozen=True)
+class Verified:
+    witness_head:str
+    state_head:str
+    anchor:dict
+    record:dict
+
+class RegularStore:
+    """No genesis or repair. Requires separately commissioned ready checkpoint."""
+    def __init__(self,files):
+        self.files=files
+    def _read(self):
+        wh=self.files.head(WITNESS)
+        a=_validate_anchor(self.files.blob(wh,ANCHOR))
+        require(a["phase"]=="ready")
+        sh=self.files.head(STATE);require(sh==a["commit"])
+        raw=self.files.blob(sh,cp.CHECKPOINT)
+        require(type(raw) is bytes and cp.chain(raw)==a["digest"])
+        record=cp.decode(raw);require(record["revision"]==a["revision"])
+        require(self.files.head(WITNESS)==wh and self.files.head(STATE)==sh)
+        return Verified(wh,sh,a,record)
+    def read(self):
+        v=self._read()
+        return Snapshot(v.state_head,cp.projection(v.record))
+    def _save(self,v,change):
+        require(change.before_digest==v.anchor["digest"] and change.record["revision"]==v.anchor["revision"]+1)
+        pending={**v.anchor,"phase":"pending","next_digest":cp.chain(change.additions[cp.CHECKPOINT]),"next_revision":change.record["revision"]}
+        wh=self.files.cas(WITNESS,v.witness_head,{ANCHOR:journal._encode(pending)})
+        sh=self.files.cas(STATE,v.state_head,change.additions)
+        ready={"phase":"ready","commit":sh,"digest":pending["next_digest"],"revision":pending["next_revision"]}
+        self.files.cas(WITNESS,wh,{ANCHOR:journal._encode(ready)})
+        got=self._read()
+        require(got.anchor==ready and cp.encode(got.record)==cp.encode(change.record))
+        return Snapshot(got.state_head,cp.projection(got.record))
+    def rotate(self,bundle,root,*,at,run_id):
+        v=self._read()
+        require(self.files.head(CONTENT)==bundle.commit)
+        verified=approved_bundle(self.files,bundle.day,root)
+        require(verified==bundle)
+        change=cp.rollover(v.record,bundle,root,at=at,run_id=run_id,
+                           read_blob=lambda p:self.files.blob(v.state_head,p))
+        return self._save(v,change)
+    def pinned_bundle(self,root):
+        v=self._read()
+        require(v.record["commit"] is not None)
+        bundle=_bundle_at(self.files,v.record["commit"],v.record["day"],root)
+        cp.check_bundle(v.record,bundle,root)
+        return bundle
+    def pinned_catalog(self,bundle,root):
+        v=self._read()
+        return cp.check_bundle(v.record,bundle,root)
+    def compare_and_swap(self,expected_sha,candidate):
+        v=self._read()
+        if v.state_head!=expected_sha: raise StateConflict("regular checkpoint head changed")
+        return self._save(v,cp.append(v.record,candidate))
+
+def make_approval(bundle,root,*,owner_approved):
+    """Produce canonical manifest only after caller separately confirms rights
+    and editorial review. This does not publish or grant branch permissions."""
+    require(owner_approved is True)
+    bundle.catalog(root)
+    return journal._encode({"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,
+                            "approved":True,"text_only":True})
+
+def day_tick(store,bundle,root,*,clock,client,run_id):
+    """Single scheduler tick with pinned bytes; injected client, no auto plan.
+    Production caller still needs explicit release/auth/ruleset and time gates.
+    """
+    now=rt.scheduler._utc(clock())
+    require(rt.rules.local_day(now)==bundle.day)
+    catalog=store.pinned_catalog(bundle,root)
+    # Bound expired-slot maintenance after an outage. No catch-up batch.
+    snapshot=store.read()
+    pending=[s for s in snapshot.state["plan_slots"] if s["status"] in {"planned","rejected"}
+             and rt.rules.parse_at(s["planned_at"])<=now]
+    if len(pending)>3:
+        if any(s["status"] in {"reserved","unknown"} for s in snapshot.state["plan_slots"]):
+            return rt.scheduler.TickResult("blocked")
+        for slot in sorted(pending,key=lambda s:s["planned_at"])[:3]:
+            candidate=cp.state.expire_slot(snapshot.state,slot_id=slot["slot_id"],at=cp.state._utc(now),run_id=run_id)
+            snapshot=store.compare_and_swap(snapshot.sha,candidate)
+        return rt.scheduler.TickResult("idle")
+    return rt.scheduler.Scheduler(store=store,client=client,clock=clock).tick(
+        catalog,[],root,content_commit=bundle.commit,run_id=run_id)
+
+class RegularGraphQLExecutor:
+    """Fixed HTTPS endpoint reusing the verified wire; offline only in TASK-023."""
+    def __init__(self,*,token,factory):
+        from . import https_adapters as wire
+        require(type(token) is str and wire._GITHUB_TOKEN.fullmatch(token) is not None)
+        self._wire=wire._Wire(factory=factory,offline_simulation=True,live_release=False)
+        self._token=token
+    def __repr__(self):
+        return "RegularGraphQLExecutor(<redacted>)"
+    def execute(self,query,variables):
+        import json
+        from . import content
+        require(allowed(query,variables))
+        body=json.dumps({"query":query,"variables":variables},ensure_ascii=False,separators=(",",":"),allow_nan=False).encode()
+        require(len(body)<=2_000_000)
+        try:
+            status,data=self._wire._post("api.github.com","/graphql",
+                {"Authorization":"Bearer "+self._token,"Content-Type":"application/json","Accept":"application/json"},body,8_000_000)
+            require(status==200)
+            return content.parse_json(data)
+        except Exception:
+            raise StateStoreError("regular wire uncertain; HOLD") from None
