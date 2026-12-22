@@ -1,17 +1,18 @@
 name: Regular text publisher
 on:
   schedule:
-    - cron: '2-57/5 * * * *'
+    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: Read-only inspection or explicitly authorized journal commissioning
+        description: Read-only inspection, authorized commissioning, or one guarded normal tick
         required: true
         type: choice
         default: inspect
         options:
           - inspect
           - commission
+          - tick
       release_sha:
         description: Exact reviewed main commit
         required: true
@@ -25,7 +26,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: For commission only, type COMMISSION REGULAR
+        description: "Commission: COMMISSION REGULAR; one manual tick: RUN REGULAR TICK"
         required: false
         type: string
 permissions:
@@ -70,7 +71,7 @@ jobs:
           REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
           REG_CONFIRM: ${{ inputs.confirmation }}
   tick:
-    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && startsWith(vars.TELEGRAM_REGULAR_RELEASE_024, format('{0}:', github.sha))
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && startsWith(vars.TELEGRAM_REGULAR_RELEASE_024, format('{0}:', github.sha)) && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'tick' && inputs.confirmation == 'RUN REGULAR TICK' && github.actor == 'kurbanovsamvel-cell' && github.triggering_actor == 'kurbanovsamvel-cell' && inputs.release_sha == github.sha && vars.TELEGRAM_REGULAR_RELEASE_024 == format('{0}:{1}:{2}', inputs.release_sha, inputs.start_day, inputs.ruleset_updated)))
     runs-on: ubuntu-latest
     timeout-minutes: 8
     permissions:
@@ -87,3 +88,7 @@ jobs:
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           REG_MODE: tick
           REGULAR_RELEASE: ${{ vars.TELEGRAM_REGULAR_RELEASE_024 }}
+          REG_RELEASE_SHA: ${{ inputs.release_sha }}
+          REG_START_DAY: ${{ inputs.start_day }}
+          REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
+          REG_CONFIRM: ${{ inputs.confirmation }}

@@ -96,6 +96,29 @@ class GuardTests(TestCase):
         self.assertEqual((mode,start.isoformat(),updated.isoformat()),("tick","2026-12-23","2026-12-22T13:00:00+00:00"))
         for k,bad in (("REGULAR_RELEASE",""),("GITHUB_RUN_ATTEMPT","2"),("GITHUB_EVENT_NAME","workflow_dispatch"),("GITHUB_REF","refs/heads/dev/telegram-modernization")):
             with self.subTest(k=k),self.assertRaises(Exception):live.guard({**self.env(),k:bad},SHA)
+    def test_manual_tick_exact_owner_pin_and_confirmation(self):
+        e={**self.env(),"GITHUB_EVENT_NAME":"workflow_dispatch",
+           "GITHUB_ACTOR":live.OWNER,"GITHUB_TRIGGERING_ACTOR":live.OWNER,
+           "REG_RELEASE_SHA":SHA,"REG_START_DAY":"2026-12-23",
+           "REG_RULESET_UPDATED":UPDATED,"REG_CONFIRM":live.MANUAL_CONFIRM}
+        self.assertEqual(live.guard(e,SHA)[0],"tick")
+        for key,bad in (("GITHUB_ACTOR","other"),("GITHUB_TRIGGERING_ACTOR","other"),
+                        ("REG_CONFIRM",""),("REG_RELEASE_SHA","b"*40),
+                        ("REG_START_DAY","2026-12-24"),("REG_RULESET_UPDATED","wrong"),
+                        ("REGULAR_RELEASE",""),("GITHUB_RUN_ATTEMPT","2"),
+                        ("GITHUB_REF","refs/heads/dev/telegram-schedule")):
+            with self.subTest(key=key),self.assertRaises(Exception):
+                live.guard({**e,key:bad},SHA)
+    def test_manual_tick_workflow_same_job_and_no_dispatch_loop(self):
+        s=(ROOT/".github/workflows/post-regular.yml").read_text()
+        self.assertIn("cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'",s)
+        self.assertIn("inputs.mode == 'tick'",s)
+        self.assertIn("inputs.confirmation == 'RUN REGULAR TICK'",s)
+        self.assertIn("github.triggering_actor == 'kurbanovsamvel-cell'",s)
+        self.assertIn("vars.TELEGRAM_REGULAR_RELEASE_024 == format('{0}:{1}:{2}'",s)
+        self.assertNotIn("actions: write",s)
+        self.assertEqual(s.count("REG_MODE: tick"),1)
+        self.assertIn("group: post-quote",s)
     def test_commission_requires_phrase(self):
         e={**self.env(),"REG_MODE":"commission","GITHUB_EVENT_NAME":"workflow_dispatch","REG_RELEASE_SHA":SHA,"REG_START_DAY":"2026-12-23","REG_RULESET_UPDATED":UPDATED}
         with self.assertRaises(Exception):live.guard(e,SHA)
