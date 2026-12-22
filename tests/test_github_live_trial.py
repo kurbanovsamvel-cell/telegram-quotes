@@ -202,6 +202,26 @@ class DiagnosticTests(unittest.TestCase):
         self.publish.assert_not_called()
         self.assertEqual(self.dual.state.mutations+self.dual.witness.mutations,0)
 
+    def test_inspect_uses_real_graphql_constructor_with_new_token(self):
+        import json
+        from telegram_bot import https_adapters as wire
+        self.secret = "ghs_12345_fixture-header." + "x-"*900 + ".fixture_signature"
+        self.env["GH_TOKEN"] = self.secret
+        def graphql_post(host,path,headers,body,limit):
+            self.assertEqual((host,path),("api.github.com","/graphql"))
+            self.assertEqual(headers["Authorization"],"Bearer "+self.secret)
+            obj=json.loads(body)
+            self.assertIn(obj["query"],(w.READ,trial.READ))
+            return 200,json.dumps(self.dual(obj["query"],obj["variables"])).encode()
+        with patch("telegram_bot.live_text_trial.GitHubGraphQLExecutor",new=wire.GitHubGraphQLExecutor), patch.object(wire._Wire,"_post",side_effect=graphql_post) as post:
+            self.assertEqual(live.main(),0)
+            self.assertEqual(post.call_count,3)
+        self.assertIn("PASS: protections",self.out.getvalue())
+        self.assertNotIn(self.secret,self.out.getvalue())
+        self.target.assert_not_called()
+        self.publish.assert_not_called()
+        self.assertEqual(self.dual.state.mutations+self.dual.witness.mutations,0)
+
     def test_missing_github_credential_holds_before_http(self):
         self.env.pop("GH_TOKEN")
         self.assert_hold("GITHUB_CREDENTIAL")

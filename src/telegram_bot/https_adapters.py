@@ -21,7 +21,10 @@ _TELEGRAM_PATH = re.compile(
     r"https://api\.telegram\.org(/bot[1-9][0-9]{0,19}:[A-Za-z0-9_-]{20,128}/"
     r"(sendMessage|sendPhoto|sendAnimation|sendVideo))", re.ASCII)
 _MULTIPART = re.compile(r"multipart/form-data; boundary=tg-[0-9a-f]{48}-[0-9]{1,10}", re.ASCII)
-_GITHUB_TOKEN = re.compile(r"[A-Za-z0-9_]{20,512}", re.ASCII)
+# GitHub installation credentials are opaque bearer tokens. Since April 2026
+# GitHub also issues ghs_APPID_JWT tokens with periods, hyphens and variable
+# length. Validate header safety (RFC 6750 b64token), not a legacy token shape.
+_GITHUB_TOKEN = re.compile(r"[A-Za-z0-9._~+/-]{20,8192}={0,2}", re.ASCII)
 _TIMEOUT = 20.0
 
 

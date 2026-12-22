@@ -245,9 +245,18 @@ class WireTests(unittest.TestCase):
             publisher.send_once(catalog, ROOT, **kwargs)
         self.assertEqual(len(tg.requests), 1)
 
+    def test_graphql_accepts_new_stateless_installation_token(self):
+        token = "ghs_12345_" + "fixture-header." + "x-"*900 + ".fixture_signature"
+        factory = Factory(Response(raw=b'{"data":{"repository":null}}'))
+        adapter = wire.GitHubGraphQLExecutor(token=token, factory=factory, offline_simulation=True)
+        self.assertEqual(adapter.execute(remote.READ_QUERY, READ), {"data":{"repository":None}})
+        self.assertEqual(factory.requests[0][2]["headers"]["Authorization"], "Bearer "+token)
+        self.assertNotIn(token, repr(adapter))
+
     def test_graphql_rejects_bad_credentials(self):
         factory = Factory()
-        for token in ("bad", GITHUB + "\r\n", GITHUB + " "):
+        for token in ("bad", GITHUB + "\r\n", GITHUB + " ", GITHUB + "\t",
+                      GITHUB + "é", "x"*8193, GITHUB+"=x", GITHUB+"\x00"):
             with self.assertRaises(wire.WireError):
                 wire.GitHubGraphQLExecutor(token=token, factory=factory, offline_simulation=True)
         self.assertEqual(factory.calls, [])
