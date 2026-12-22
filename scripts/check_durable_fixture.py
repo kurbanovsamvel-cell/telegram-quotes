@@ -38,14 +38,14 @@ def rehearsal():
     # Strictly separate synthetic test fixture. Never update/publish original 148.
     posts = []
     template = catalog["posts"][0]
-    for index in range(576):
+    for index in range(600):
         p = copy.deepcopy(template)
         p.update(id=uid("post/"+str(index)),text=f"Синтетическое испытание журнала {index}.",
                  author=None,source=None,attribution_status="unverified",media=None,type="text")
         posts.append(p)
     sample = {"schema_version":1,"posts":posts}
     profile = rules.profile_defaults()
-    profile.update(min_per_hour=3,max_per_hour=3,daily_limit=72,
+    profile.update(min_per_hour=3,max_per_hour=3,daily_limit=60,
                    max_branded_cards_per_day=0,max_branded_videos_per_day=0,cta_percent=0)
     base = datetime(2026,12,21,21,tzinfo=timezone.utc)
     started = time.monotonic()
@@ -58,8 +58,8 @@ def rehearsal():
         current=store.read()
         current=store.compare_and_swap(current.sha,state.upgrade_schedule(current.state,
                                   owner_approved=True,at=stamp(base),run_id=uid("upgrade")))
-        # No reservations, fake or real sends. Eight days of plans only.
-        for day in range(8):
+        # No reservations, fake or real sends. Ten days of plans only.
+        for day in range(10):
             at=base+timedelta(days=day)
             candidate=scheduler.build_day_plan(current.state,sample,[],ROOT,content_commit="a"*40,
                       profile=profile,seed=7,at=at,run_id=uid("day/"+str(day)))
@@ -70,10 +70,10 @@ def rehearsal():
         assert DurableGate(gate_root).status().blocked and gate.status().blocked
         encoded=len(state.encode_state(reopened.state))
         slots=len(reopened.state["plan_slots"])
-        if encoded<=OLD_GIT_CAP or slots!=576 or any(s["status"]!="planned" for s in reopened.state["plan_slots"]):
+        if encoded<=OLD_GIT_CAP or slots!=600 or any(s["status"]!="planned" for s in reopened.state["plan_slots"]):
             raise RuntimeError("capacity rehearsal did not meet intended fixture")
         result={"mode":"offline_plans_only","publication_enabled":False,"release_ready":False,
-                "synthetic_calendar_days":8,"synthetic_planned_slots":slots,
+                "synthetic_calendar_days":10,"synthetic_planned_slots":slots,
                 "real_transport_calls":0,"simulated_transport_calls":0,"remote_state_writes":0,
                 "state_projection_bytes":encoded,"previous_git_blob_limit_bytes":OLD_GIT_CAP,
                 "sqlite_file_bytes":(state_root/DB_NAME).stat().st_size,

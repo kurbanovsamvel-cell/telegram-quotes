@@ -60,7 +60,7 @@ def validate_descriptor(descriptor):
                 or baseline["catalog_sha256"] != BASE_CATALOG_SHA256
                 or type(baseline["posts"]) is not int or baseline["posts"] != 148):
             _fail()
-        rules.validate_profile(descriptor["schedule_profile"])
+        rules.validate_new_profile(descriptor["schedule_profile"])
         daily = descriptor["daily_refresh"]
         if (type(daily) is not dict or set(daily) != REFRESH_FIELDS
                 or daily["schedule_enabled"] is not False or daily["auto_approve"] is not False

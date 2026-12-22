@@ -49,7 +49,7 @@
     ],
     "min_per_hour": 1,
     "max_per_hour": 3,
-    "daily_limit": 72,
+    "daily_limit": 60,
     "min_interval_seconds": 720,
     "planned_interval_seconds": 900,
     "max_lateness_seconds": 1200,

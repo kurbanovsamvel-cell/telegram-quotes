@@ -57,7 +57,7 @@ class ReleaseGateTests(unittest.TestCase):
                 gate.validate_descriptor(dict(self.config, **{key: value}))
         for key, value in (("publication_enabled", True), ("max_branded_cards_per_day", 16),
                            ("max_branded_videos_per_day", 6), ("repeat_policy", "repeat"),
-                           ("daily_limit", 73)):
+                           ("daily_limit", 61), ("daily_limit", 72), ("daily_limit", 73)):
             cfg = copy.deepcopy(self.config)
             cfg["schedule_profile"][key] = value
             with self.assertRaises(gate.ReleaseGateError):

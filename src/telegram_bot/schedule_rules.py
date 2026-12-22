@@ -7,10 +7,11 @@ import copy
 
 MSK = ZoneInfo("Europe/Moscow")
 BOUNDARY_GUARD = 120  # conservative guard; transport still absent
+OWNER_DAILY_LIMIT = 60  # owner decision 2026-12-22, new plans only
 DEFAULT_PROFILE = {
     "publication_enabled": False, "allowed_hours": list(range(24)),
     "allowed_weekdays": list(range(7)), "min_per_hour": 1, "max_per_hour": 3,
-    "daily_limit": 72, "min_interval_seconds": 720, "planned_interval_seconds": 900,
+    "daily_limit": OWNER_DAILY_LIMIT, "min_interval_seconds": 720, "planned_interval_seconds": 900,
     "max_lateness_seconds": 1200, "cta_percent": 10, "repeat_policy": "pause",
     "max_branded_cards_per_day": 15, "max_branded_videos_per_day": 5,
 }
@@ -45,6 +46,14 @@ def validate_profile(profile):
     if (profile["min_per_hour"] > profile["max_per_hour"]
             or profile["planned_interval_seconds"] < profile["min_interval_seconds"]):
         raise ScheduleError("inconsistent scheduler profile")
+
+
+def validate_new_profile(profile):
+    """New plans must obey the owner's ceiling; historical replay uses the
+    original validated profile (up to 72) and must never rewrite history."""
+    validate_profile(profile)
+    if profile["daily_limit"] > OWNER_DAILY_LIMIT:
+        raise ScheduleError("new profile exceeds owner daily limit")
 
 
 def local_day(at):

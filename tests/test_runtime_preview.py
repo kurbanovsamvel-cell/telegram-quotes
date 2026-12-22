@@ -107,7 +107,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(plan['planned_counts']['card'],15)
         self.assertEqual(plan['planned_counts']['video'],5)
         self.assertEqual(len(plan['slots']),sum(plan['planned_counts'].values()))
-        self.assertLessEqual(len(plan['slots']),72)
+        self.assertLessEqual(len(plan['slots']),60)
         self.assertEqual(len({s['post_id'] for s in plan['slots']}),len(plan['slots']))
         baseline=self.read().sha
         result=self.plan(self.restart(),seed=999)

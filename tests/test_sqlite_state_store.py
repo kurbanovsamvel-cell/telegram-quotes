@@ -249,7 +249,7 @@ class SQLiteTests(unittest.TestCase):
     def schedule(self, current, assignments, day=0):
         at = BASE + timedelta(days=day)
         return state.schedule_day(current, date=schedule_rules.local_day(at),
-                profile=schedule_rules.profile_defaults(), seed=day, assignments=assignments,
+                profile={**schedule_rules.profile_defaults(), "daily_limit": 72}, seed=day, assignments=assignments,
                 at=ts(at), run_id=self.run)
 
     def test_byte_capacity_reserves_resolution_and_rejects_larger_plan(self):

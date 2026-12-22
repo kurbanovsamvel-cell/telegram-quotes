@@ -140,7 +140,7 @@ class PlanTests(Fixture):
         kinds = [s["assignment"]["variant_type"] for s in slots]
         self.assertEqual(kinds.count("card"), 15)
         self.assertEqual(kinds.count("video"), 5)
-        self.assertLessEqual(len(slots), 72)
+        self.assertLessEqual(len(slots), 60)
         self.assertGreater(len(slots), 20)
         self.assertEqual(len(slots), len({s["post_id"] for s in slots}))
         self.assertEqual(len(slots), len(self.plan(variants=[])["plan_slots"]))
@@ -148,6 +148,22 @@ class PlanTests(Fixture):
         self.assertTrue(all(b-a >= timedelta(minutes=15) for a,b in zip(times,times[1:])))
         with self.assertRaises(ScheduleError):
             self.plan(current=current, seed=99)
+
+    def test_owner_daily_ceiling_exact_and_legacy_profile_replay(self):
+        profile = {**self.profile, "min_per_hour": 3, "max_per_hour": 3}
+        self.assertEqual(profile["daily_limit"], 60)
+        plan = self.plan(profile=profile)
+        slots = plan["plan_slots"]
+        self.assertEqual(len(slots), 60)
+        kinds = [s["assignment"]["variant_type"] for s in slots]
+        self.assertEqual((kinds.count("plain"), kinds.count("card"), kinds.count("video")),
+                         (40, 15, 5))
+        old = {**profile, "daily_limit": 72}
+        rules.validate_profile(old)
+        with self.assertRaises(ScheduleError):
+            rules.validate_new_profile(old)
+        with self.assertRaises(ScheduleError):
+            self.plan(profile=old)
 
     def test_limited_slots_and_unapproved_variants(self):
         profile = {**self.profile, "daily_limit": 3}
@@ -168,7 +184,7 @@ class PlanTests(Fixture):
 
     def test_profile_bounds_and_no_live_enable(self):
         for key, value in (("publication_enabled", True), ("max_branded_cards_per_day", 16),
-                           ("max_branded_videos_per_day", 6), ("daily_limit", 73),
+                           ("max_branded_videos_per_day", 6), ("daily_limit", 61), ("daily_limit", 72), ("daily_limit", 73),
                            ("min_per_hour", 0), ("allowed_hours", [1,1]), ("repeat_policy", "repeat"),
                            ("cta_percent", True)):
             with self.subTest(key=key), self.assertRaises(ScheduleError):

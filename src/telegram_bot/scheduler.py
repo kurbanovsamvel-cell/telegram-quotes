@@ -167,7 +167,7 @@ def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commi
     if system_failure_blocked(current) or any(
             s["status"] in {"reserved", "unknown"} for s in current["plan_slots"]):
         raise ScheduleError("unresolved or system failure")
-    rules.validate_profile(profile)
+    rules.validate_new_profile(profile)
     if type(seed) is not int or not 0 <= seed < 2**63:
         raise ScheduleError("invalid deterministic seed")
     _sha(content_commit, 40)

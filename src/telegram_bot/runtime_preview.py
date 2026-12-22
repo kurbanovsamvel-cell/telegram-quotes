@@ -174,7 +174,7 @@ class RuntimePreview:
             profile, profile_hash = _freeze(profile,MAX_PIN)
             _sha40(content_commit)
             state.initial_state(cycle_id)  # validate ID before touching disk
-            rules.validate_profile(profile)
+            rules.validate_new_profile(profile)
             with _root(fixture_root,repo_root,write=True,empty=True) as (root,fd):
                 content.validate_catalog(catalog,repo_root)
                 if type(variants) is not list or len(variants)>MAX_VARIANTS:
@@ -202,7 +202,7 @@ class RuntimePreview:
             _fail('fixture initialization stopped; no reset or network')
 
     def _validate_inputs(self):
-        rules.validate_profile(self._profile)
+        rules.validate_new_profile(self._profile)
         content.validate_catalog(self._catalog,self._source)
         if type(self._variants) is not list or len(self._variants)>MAX_VARIANTS:
             _fail('invalid fixture variant inventory size')
