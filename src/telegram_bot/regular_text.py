@@ -100,6 +100,12 @@ def profile():
     return p
 
 
+def media_profile():
+    p = profile()
+    p.update(max_branded_cards_per_day=15, max_branded_videos_per_day=5)
+    return p
+
+
 def pilot_prefix(current):
     """Require the genuine shape of a confirmed single pilot, without reset.
 
@@ -128,9 +134,11 @@ def _check_regular_history(current):
         check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
               "unsupported regular event")
         if action == "schedule_day":
-            check(e["date"] > start_day and e["profile"] == profile())
+            check(e["date"] > start_day and e["profile"] in (profile(), media_profile()))
             for a in e["assignments"]:
-                check(a["variant_type"] == "plain" and not a["cta_planned"] and a["media_sha256"] is None)
+                check(not a["cta_planned"])
+                if e["profile"] == profile():
+                    check(a["variant_type"] == "plain" and a["media_sha256"] is None)
                 check(a["post_id"] not in assigned)
                 assigned.add(a["post_id"])
     for s in current["plan_slots"]:
