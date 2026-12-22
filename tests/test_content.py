@@ -23,7 +23,7 @@ from telegram_bot import content
 
 class MigrationTests(unittest.TestCase):
     def setUp(self):
-        self.raw = (ROOT / "quotes.csv").read_bytes()
+        self.raw = (ROOT / "tests/fixtures/legacy-quotes.csv").read_bytes()
 
     def generate(self, raw=None):
         raw = self.raw if raw is None else raw
@@ -87,7 +87,7 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(0, migrate.main(args))
                 self.assertEqual(0, migrate.main(args + ["--dry-run"]))
             self.assertFalse(out.exists())
-            self.assertEqual(self.raw, (ROOT / "quotes.csv").read_bytes())
+            self.assertEqual(self.raw, (ROOT / "tests/fixtures/legacy-quotes.csv").read_bytes())
 
     def test_explicit_new_local_file_and_no_overwrite(self):
         with tempfile.TemporaryDirectory() as directory:
