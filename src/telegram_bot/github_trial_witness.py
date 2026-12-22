@@ -12,6 +12,7 @@ from . import remote_state as remote, remote_sharded_trial as trial, sharded_git
 from .state_store import StateStoreError
 
 REF = "refs/heads/bot-witness"
+BRANCH = "bot-witness"
 HEAD = "anchor.json"
 HEADLINE = "Append trial witness transition"
 VARS = {"owner": remote.OWNER, "name": remote.REPO, "ref": REF}
@@ -70,7 +71,7 @@ def allowed(query, variables):
             return variables == VARS
         _check(query == CAS)
         v = obj(obj(variables, "input")["input"], "branch", "expectedHeadOid", "message", "fileChanges")
-        _check(v["branch"] == {"repositoryNameWithOwner": remote.REPOSITORY, "refName": REF}
+        _check(v["branch"] == {"repositoryNameWithOwner": remote.REPOSITORY, "branchName": BRANCH}
                and v["message"] == {"headline": HEADLINE})
         sha(v["expectedHeadOid"])
         a = obj(v["fileChanges"], "additions")["additions"]
@@ -130,7 +131,7 @@ class GitHubTrialWitness:
     def _cas(self, before, record):
         raw = journal._encode(record)
         _decode(raw)
-        variables = {"input": {"branch": {"repositoryNameWithOwner": remote.REPOSITORY, "refName": REF},
+        variables = {"input": {"branch": {"repositoryNameWithOwner": remote.REPOSITORY, "branchName": BRANCH},
                     "expectedHeadOid": before, "message": {"headline": HEADLINE},
                     "fileChanges": {"additions": [{"path": HEAD, "contents": base64.b64encode(raw).decode()}]}}}
         r = obj(obj(self._call(CAS, variables, "createCommitOnBranch"), "commit")["commit"],

@@ -63,6 +63,33 @@ class Tests(unittest.TestCase):
         with self.assertRaises(live.TrialError):
             live.run_trial(self.store,self.client(),ROOT,now=lambda:self.at)
         self.assertEqual(len(self.calls),1)
+    def test_real_wire_full_pilot_matches_documented_schema(self):
+        import json
+        from telegram_bot import https_adapters as wire
+        token = "ghs_12345_fixture-header." + "x-"*900 + ".fixture_signature"
+        writes=[]
+        def graphql_post(host,path,headers,body,limit):
+            self.assertEqual((host,path),("api.github.com","/graphql"))
+            self.assertEqual(headers["Authorization"],"Bearer "+token)
+            obj=json.loads(body)
+            query, values=obj["query"],obj["variables"]
+            if query in (w.CAS,trial.CAS):
+                branch = "bot-witness" if query == w.CAS else "bot-state"
+                self.assertEqual(values["input"]["branch"],
+                                 {"repositoryNameWithOwner":"kurbanovsamvel-cell/telegram-quotes",
+                                  "branchName":branch})
+                writes.append(branch)
+            return 200,json.dumps(self.dual(query,values)).encode()
+        with patch.object(wire._Wire,"_post",side_effect=graphql_post):
+            executor=wire.GitHubGraphQLExecutor(token=token,factory=__import__("http.client",fromlist=["HTTPSConnection"]).HTTPSConnection,live_release=True)
+            self.watch=w.GitHubTrialWitness(executor.execute)
+            self.store=trial.GitHubShardedTrialStore(execute=executor.execute,witness_store=self.watch,live_release=True)
+            result=live.run_trial(self.store,self.client(),ROOT,now=lambda:self.at)
+            self.assertEqual(result.status,"confirmed")
+            self.assertEqual(self.store.read().state["revision"],4)
+        self.assertEqual(writes,["bot-witness","bot-state","bot-witness"]*4)
+        self.assertEqual(len(self.calls),1)
+
     def test_unknown_no_retry(self):
         self.assertEqual(live.run_trial(self.store,self.client(True),ROOT,now=lambda:self.at).status,'unknown')
         with self.assertRaises(live.TrialError):

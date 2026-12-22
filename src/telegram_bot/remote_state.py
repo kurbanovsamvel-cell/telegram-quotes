@@ -18,6 +18,7 @@ from .state_store import REF, SHA, ZERO_SHA, Snapshot, StateConflict, StateStore
 OWNER = "kurbanovsamvel-cell"
 REPO = "telegram-quotes"
 REPOSITORY = f"{OWNER}/{REPO}"
+BRANCH = "bot-state"  # GraphQL CommittableBranch.branchName; REF is for reads
 STATE_PATH = "state.json"
 MAX_STATE_BYTES = 1_048_576  # conservative DEV cap; never truncate/compact automatically
 COMMIT_HEADLINE = "Append publication state journal"
@@ -227,7 +228,7 @@ class RemoteGitStateStore:
         # All target and path fields are adapter constants, never derived from
         # a response or caller input. Exactly one replacement and no deletions.
         result = self._call(CAS_MUTATION, {"input": {
-            "branch": {"repositoryNameWithOwner": REPOSITORY, "refName": REF},
+            "branch": {"repositoryNameWithOwner": REPOSITORY, "branchName": BRANCH},
             "expectedHeadOid": expected_sha,
             "message": {"headline": COMMIT_HEADLINE},
             "fileChanges": {"additions": [{"path": STATE_PATH, "contents": base64.b64encode(raw).decode("ascii")}]},

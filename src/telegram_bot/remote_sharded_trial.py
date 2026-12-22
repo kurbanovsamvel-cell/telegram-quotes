@@ -99,7 +99,7 @@ def allowed(query, variables):
             return variables == VARS
         _check(query == CAS)
         v = obj(obj(variables, "input")["input"], "branch", "expectedHeadOid", "message", "fileChanges")
-        _check(v["branch"] == {"repositoryNameWithOwner": remote.REPOSITORY, "refName": remote.REF}
+        _check(v["branch"] == {"repositoryNameWithOwner": remote.REPOSITORY, "branchName": remote.BRANCH}
                and v["message"] == {"headline": HEADLINE})
         sha(v["expectedHeadOid"])
         additions = obj(v["fileChanges"], "additions")["additions"]
@@ -215,7 +215,7 @@ class GitHubShardedTrialStore:
             # Durable pending marker FIRST; no automatic removal on exceptions.
             ticket = self._witness.begin(a, plan.next_witness)
             data = self._call(CAS, {"input": {
-                "branch": {"repositoryNameWithOwner": remote.REPOSITORY, "refName": remote.REF},
+                "branch": {"repositoryNameWithOwner": remote.REPOSITORY, "branchName": remote.BRANCH},
                 "expectedHeadOid": expected_sha, "message": {"headline": HEADLINE},
                 "fileChanges": {"additions": [{"path": p, "contents": base64.b64encode(raw).decode("ascii")}
                                              for p, raw in sorted(plan.additions.items())]},
