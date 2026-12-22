@@ -166,6 +166,9 @@ class DiagnosticTests(unittest.TestCase):
         for status in ("in_progress","queued","waiting","pending","requested"):
             self.responses[base+f"/actions/workflows/460348097/runs?status={status}&per_page=1"]={"total_count":0}
         def fetch(path, token=None):
+            # Reproduce the actual runner's HTTP_403 on anonymous GET.
+            if token != self.secret:
+                raise live.RestFailure("HTTP_403")
             value = self.responses[path]
             if isinstance(value, Exception):
                 raise value
@@ -198,6 +201,11 @@ class DiagnosticTests(unittest.TestCase):
         self.target.assert_not_called()
         self.publish.assert_not_called()
         self.assertEqual(self.dual.state.mutations+self.dual.witness.mutations,0)
+
+    def test_missing_github_credential_holds_before_http(self):
+        self.env.pop("GH_TOKEN")
+        self.assert_hold("GITHUB_CREDENTIAL")
+        self.executor.assert_not_called()
 
     def test_exact_timestamp_mismatch(self):
         self.responses[self.base+f"/rulesets/{live.RULESET}"]["updated_at"]="2026-12-22T09:56:09Z"
@@ -275,3 +283,18 @@ class RestDiagnosticTests(unittest.TestCase):
             with self.assertRaises(live.RestFailure) as error:
                 live._get(path)
             self.assertEqual(error.exception.code,"REST_TRANSPORT")
+
+    def test_rule_get_uses_authorization_header(self):
+        path="/repos/"+live.REPO+f"/rulesets/{live.RULESET}"
+        fixture="fixture_only_token_1234567890"
+        with patch("socket.socket",side_effect=AssertionError("network forbidden")), patch("http.client.HTTPSConnection") as factory:
+            from unittest.mock import Mock
+            conn=factory.return_value
+            response=Mock(status=403)
+            conn.getresponse.return_value=response
+            with self.assertRaises(live.RestFailure) as error:
+                live._get(path, fixture)
+            self.assertEqual(error.exception.code,"HTTP_403")
+            conn.request.assert_called_once()
+            self.assertEqual(conn.request.call_args.kwargs["headers"]["Authorization"],"Bearer "+fixture)
+            factory.assert_called_once()
