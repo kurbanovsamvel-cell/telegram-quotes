@@ -66,6 +66,10 @@ class FakeGitHub:
                           'parents':{'totalCount':int(self.parent is not None),
                                      'nodes':[] if self.parent is None else [{'oid':self.parent}]}}}}}}
         x = variables['input']
+        # Check the documented schema independently from the production whitelist.
+        expected = "bot-state" if query == trial.CAS else "bot-witness"
+        assert x["branch"] == {"repositoryNameWithOwner":"kurbanovsamvel-cell/telegram-quotes",
+                               "branchName":expected}, "invalid CommittableBranch input"
         self.mutations += 1
         if self.reject or x['expectedHeadOid'] != self.head:
             return {'errors':[{'message':'fixture conflict'}]}
@@ -193,9 +197,12 @@ class Trial(unittest.TestCase):
         a=self.store.read()
         p=journal.plan_append(self.fake.files,witness=self.witness.read().witness,
                               candidate=state.upgrade_schedule(a.state,owner_approved=True,at=ts(BASE),run_id=self.run))
-        variables={'input':{'branch':{'repositoryNameWithOwner':remote.REPOSITORY,'refName':remote.REF},
+        variables={'input':{'branch':{'repositoryNameWithOwner':remote.REPOSITORY,'branchName':'bot-state'},
                     'expectedHeadOid':a.sha,'message':{'headline':trial.HEADLINE},
                     'fileChanges':{'additions':[{'path':k,'contents':base64.b64encode(v).decode()} for k,v in p.additions.items()]}}}
         self.assertTrue(_allowed_graphql(trial.CAS,variables))
+        incorrect=copy.deepcopy(variables)
+        incorrect["input"]["branch"]={"repositoryNameWithOwner":remote.REPOSITORY,"refName":"refs/heads/bot-state"}
+        self.assertFalse(_allowed_graphql(trial.CAS,incorrect))
         variables['input']['fileChanges']['additions'][0]['path']='quotes.csv'
         self.assertFalse(_allowed_graphql(trial.CAS,variables))

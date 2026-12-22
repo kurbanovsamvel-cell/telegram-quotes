@@ -86,7 +86,7 @@ class FakeGraphQL:
         args = variables["input"]
         if set(variables) != {"input"} or set(args) != {"branch", "expectedHeadOid", "message", "fileChanges"}:
             raise AssertionError("unexpected mutation fields")
-        if args["branch"] != {"repositoryNameWithOwner": REPOSITORY, "refName": REF}:
+        if args["branch"] != {"repositoryNameWithOwner": REPOSITORY, "branchName": "bot-state"}:
             raise AssertionError("unexpected mutation branch")
         if args["message"] != {"headline": COMMIT_HEADLINE}:
             raise AssertionError("unexpected mutation headline")
@@ -169,7 +169,7 @@ class RemoteStateTests(unittest.TestCase):
             self.assertEqual(self.fake.parent["oid"], self.sha)
             self.assertEqual([q for q, _ in self.fake.calls], [READ_QUERY, READ_QUERY, CAS_MUTATION, READ_QUERY])
             self.assertEqual(self.fake.calls[2][1], {"input": {
-                "branch": {"repositoryNameWithOwner": "kurbanovsamvel-cell/telegram-quotes", "refName": "refs/heads/bot-state"},
+                "branch": {"repositoryNameWithOwner": "kurbanovsamvel-cell/telegram-quotes", "branchName": "bot-state"},
                 "expectedHeadOid": self.sha, "message": {"headline": COMMIT_HEADLINE},
                 "fileChanges": {"additions": [{"path": "state.json", "contents": base64.b64encode(state.encode_state(self.candidate)).decode()}]},
             }})

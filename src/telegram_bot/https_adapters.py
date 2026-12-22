@@ -166,7 +166,7 @@ def _allowed_graphql(query, variables):
         sha = value["expectedHeadOid"]
         if (type(sha) is not str or not SHA.fullmatch(sha) or sha == ZERO_SHA
                 or value["branch"] != {"repositoryNameWithOwner": remote_state.REPOSITORY,
-                                       "refName": remote_state.REF}
+                                       "branchName": remote_state.BRANCH}
                 or value["message"] != {"headline": remote_state.COMMIT_HEADLINE}):
             return False
         changes = value["fileChanges"]

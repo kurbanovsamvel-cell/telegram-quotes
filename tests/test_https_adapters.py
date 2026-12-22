@@ -201,7 +201,7 @@ class WireTests(unittest.TestCase):
         self.assertEqual(result.state, candidate)
         self.assertEqual(len(factory.calls), 4)
         mutation = next(values for query, values in fake.calls if query == remote.CAS_MUTATION)
-        for key, value in (("branch", {"repositoryNameWithOwner": remote.REPOSITORY, "refName": "refs/heads/main"}),
+        for key, value in (("branch", {"repositoryNameWithOwner": remote.REPOSITORY, "branchName": "main"}),
                            ("fileChanges", {"additions": [{"path":"other.json","contents":"e30="}]}),
                            ("message", {"headline":"other"}), ("expectedHeadOid", "0"*40)):
             bad = copy.deepcopy(mutation)
