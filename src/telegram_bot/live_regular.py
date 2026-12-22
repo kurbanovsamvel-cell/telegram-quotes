@@ -25,6 +25,8 @@ LEGACY=460348097
 TRIAL=463725996
 WORKFLOW=".github/workflows/post-regular.yml"
 CONFIRM="COMMISSION REGULAR"
+MANUAL_CONFIRM="RUN REGULAR TICK"
+OWNER="kurbanovsamvel-cell"
 REPO_PATH="/repos/"+REPO
 STATUSES=("in_progress","queued","waiting","pending","requested")
 require=cp.require
@@ -38,10 +40,18 @@ def guard(env,checkout):
     mode=env.get("REG_MODE")
     require(mode in {"inspect","commission","tick"})
     if mode=="tick":
-        require(env.get("GITHUB_EVENT_NAME")=="schedule")
+        event=env.get("GITHUB_EVENT_NAME")
+        require(event in {"schedule","workflow_dispatch"})
         pin=env.get("REGULAR_RELEASE","")
         require(re.fullmatch(r"[0-9a-f]{40}:\d{4}-\d{2}-\d{2}:.+",pin) is not None)
         commit,start,updated=pin.split(":",2)
+        if event=="workflow_dispatch":
+            # Manual recovery is a normal tick, never a forced send or replay.
+            # Only the owner may invoke it, and all exact pins must match.
+            require(env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
+                    and env.get("REG_CONFIRM")==MANUAL_CONFIRM
+                    and (env.get("REG_RELEASE_SHA"),env.get("REG_START_DAY"),env.get("REG_RULESET_UPDATED"))
+                        ==(commit,start,updated))
     else:
         require(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch")
         commit,start,updated=env.get("REG_RELEASE_SHA"),env.get("REG_START_DAY"),env.get("REG_RULESET_UPDATED")
