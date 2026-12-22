@@ -21,6 +21,8 @@ from . import content, media_render
 from .media_render import MediaError
 
 MSK = ZoneInfo("Europe/Moscow")
+from . import video_policy
+
 LIMITS = {"card": 15, "video": 5}
 ASSET_FIELDS = frozenset({"path", "sha256", "source", "creator", "license", "permission_ref", "attribution", "rights"})
 RIGHTS_FIELDS = frozenset({"derivative", "synchronization", "telegram", "public_github"})
@@ -35,7 +37,7 @@ ASSET_REVIEW_FIELDS = frozenset({"sha256", "license", "permission_ref", "attribu
 ROLE_LIMIT = {"background": media_render.MAX_IMAGE_BYTES, "logo": media_render.MAX_IMAGE_BYTES,
               "font": media_render.MAX_FONT_BYTES, "audio": media_render.MAX_AUDIO_BYTES}
 ROLE_SUFFIX = {"background": {".png", ".jpg", ".jpeg"}, "logo": {".png", ".jpg", ".jpeg"},
-               "font": {".ttf", ".otf"}, "audio": {".wav"}}
+               "font": {".ttf", ".otf"}, "audio": {".wav", ".mp3", ".m4a"}}
 MAX_MANIFEST = 150_000
 MAX_INVENTORY = 2000
 DIR_FLAGS = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
@@ -354,8 +356,8 @@ def _job(job, posts):
     if kind == "card":
         if duration is not None or job["audio"] is not None:
             _error("card cannot specify video duration or audio")
-    elif type(duration) is not int or not 5 <= duration <= 7:
-        _error("video duration must be integer 5, 6, or 7")
+    elif not video_policy.valid_render_request(duration):
+        _error("video duration must be legacy 5, 6, 7 or new 15")
     assets = {k: job[k] for k in ("background", "logo", "font")}
     if kind == "video":
         assets["audio"] = job["audio"]
@@ -386,7 +388,7 @@ def _manifest(manifest):
     if kind == "card":
         if duration is not None or manifest["audio_present"] is not False:
             _error("card has invalid video/audio metadata")
-    elif type(duration) not in (float, int) or not 5 <= duration <= 7 or manifest["audio_present"] is not True:
+    elif not video_policy.valid_duration(duration) or manifest["audio_present"] is not True:
         _error("video has invalid duration/audio metadata")
     _assets(manifest["assets"], kind)
     if manifest["renderer"] != {"pillow": media_render.PILLOW_VERSION, "ffmpeg": None if kind == "card" else media_render.FFMPEG_VERSION}:
@@ -458,7 +460,9 @@ def prepare_batch(catalog: dict, repo_root: Path, asset_root: Path, draft_root: 
             card = media_render.render_card(payload["background"], payload["logo"], payload["font"], text, primary_text=post["text"])
             kind = job["kind"]
             if kind == "video":
-                raw = media_render.render_video(card, payload["audio"], job["duration_seconds"], scratch_root=draft)
+                audio = media_render.normalize_soundtrack(payload["audio"], Path(assets["audio"]["path"]).suffix.lower(),
+                    job["duration_seconds"], scratch_root=draft)
+                raw = media_render.render_video(card, audio, job["duration_seconds"], scratch_root=draft)
                 inspected = media_render.inspect_video(raw, scratch_root=draft)
             else:
                 raw = card

@@ -9,7 +9,7 @@ import zipfile
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
-from telegram_bot import regular_text as rt, regular_media as media, regular_github as gh
+from telegram_bot import regular_text as rt, regular_media as media, regular_github as gh, video_policy
 from telegram_bot import sharded_git_journal as j
 
 def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved):
@@ -46,7 +46,7 @@ def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_app
                 p=subprocess.run(["ffprobe","-v","error","-show_streams","-show_format","-of","json",str(target)],capture_output=True,check=True,timeout=10)
                 info=json.loads(p.stdout)
                 duration=float(info["format"]["duration"])
-                assert 5<=duration<=7 and abs(duration-item["duration_seconds"])<0.25
+                assert video_policy.valid_duration(item["duration_seconds"]) and abs(duration-item["duration_seconds"])<0.05
                 assert len(info["streams"])==2
                 assert any(x["codec_name"]=="h264" and x["width"]==1080 and x["height"]==1080 for x in info["streams"] if x["codec_type"]=="video")
                 assert any(x["codec_name"]=="aac" for x in info["streams"] if x["codec_type"]=="audio")
