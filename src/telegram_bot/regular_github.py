@@ -27,6 +27,7 @@ HEAD_QUERY="""query RegularHead($owner:String!,$name:String!,$ref:String!) {
 BLOB_QUERY="""query RegularBlob($owner:String!,$name:String!,$expression:String!) {
  repository(owner:$owner,name:$name) { nameWithOwner object(expression:$expression) {
  __typename ... on Blob { oid byteSize isBinary isTruncated text } } } }"""
+RATE_QUERY="query RegularRate { rateLimit { limit remaining resetAt cost } }"
 CAS=remote.CAS_MUTATION.replace("AppendPublicationState","AppendRegularCheckpoint")
 obj,sha,repo=remote._object,remote._sha,remote._repository
 require=cp.require
@@ -52,6 +53,12 @@ def _validate_anchor(raw):
 
 def allowed(query,variables):
     try:
+        # Legacy reads are used only during exact-head commissioning; legacy
+        # mutations remain forbidden in this executor.
+        from . import github_trial_witness as old_witness, remote_sharded_trial as old_trial
+        if query==old_witness.READ: return old_witness.allowed(query,variables)
+        if query==old_trial.READ: return old_trial.allowed(query,variables)
+        if query==RATE_QUERY: return variables=={}
         if query==HEAD_QUERY:
             return set(variables)==set(PREFIX)|{"ref"} and all(variables[k]==v for k,v in PREFIX.items()) and variables["ref"] in {"refs/heads/"+x for x in (STATE,WITNESS,CONTENT)}
         if query==BLOB_QUERY:
@@ -231,11 +238,11 @@ def day_tick(store,bundle,root,*,clock,client,run_id):
         catalog,[],root,content_commit=bundle.commit,run_id=run_id)
 
 class RegularGraphQLExecutor:
-    """Fixed HTTPS endpoint reusing the verified wire; offline only in TASK-023."""
-    def __init__(self,*,token,factory):
+    """Fixed HTTPS endpoint; real factory allowed only by explicit release gate."""
+    def __init__(self,*,token,factory,live_release=False):
         from . import https_adapters as wire
         require(type(token) is str and wire._GITHUB_TOKEN.fullmatch(token) is not None)
-        self._wire=wire._Wire(factory=factory,offline_simulation=True,live_release=False)
+        self._wire=wire._Wire(factory=factory,offline_simulation=not live_release,live_release=live_release)
         self._token=token
     def __repr__(self):
         return "RegularGraphQLExecutor(<redacted>)"
