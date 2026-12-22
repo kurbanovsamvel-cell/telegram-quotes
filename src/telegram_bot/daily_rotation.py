@@ -230,6 +230,11 @@ def _csv(catalog):
     lines = []
     for post in catalog["posts"]:
         fields = (post["text"], post["author"] or "")
+        # Refuse a non-normalized approved draft instead of changing only the
+        # CSV after review and breaking equality with the canonical catalog,
+        # rendered media and hashes. The editor must normalize before approval.
+        if any("—" in value for value in fields):
+            _fail("new fixture text and author must use en dash")
         if any(value != value.strip() or ";" in value or '"' in value or len(value.splitlines()) > 1
                or any(ch in value for ch in "\r\n\t\v\f\x1c\x1d\x1e\x85\u2028\u2029")
                for value in fields):

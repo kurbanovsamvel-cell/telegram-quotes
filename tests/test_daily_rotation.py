@@ -341,6 +341,25 @@ class RotationTests(unittest.TestCase):
         with self.assertRaises(rotation.RotationError):
             self.stage(inputs)
 
+    def test_owner_en_dash_new_csv_must_equal_catalog(self):
+        first = self.inputs("long-dash-text")
+        first[0]["posts"][-1]["text"] = "Новый текст — длинное тире"
+        with self.assertRaises(rotation.RotationError):
+            self.stage(first)
+        self.assertEqual(self.store.read(), self.initial)
+        second = self.inputs("long-dash-author")
+        second[0]["posts"][-1]["author"] = "Автор — псевдоним"
+        with self.assertRaises(rotation.RotationError):
+            self.stage(second)
+        self.assertEqual(self.store.read(), self.initial)
+        second[0]["posts"][-1].update(text="Новый текст – слово-поддержка",
+                                      author="Автор – псевдоним")
+        view = self.activate(self.stage(second))
+        csv = (view.snapshot_root / "quotes.csv").read_text(encoding="utf-8")
+        self.assertNotIn("—", csv)
+        self.assertIn("Новый текст – слово-поддержка;Автор – псевдоним", csv)
+        self.assertEqual(json.loads((view.snapshot_root / "content/posts.json").read_text()), second[0])
+
     def test_content_csv_semicolon_and_newline_rejected(self):
         for name, text in (("semicolon", "Раз; два"), ("newline", "Раз\nдва"), ("quote", '"Раз"')):
             inputs = self.inputs(name)

@@ -204,11 +204,21 @@ class ContentTests(unittest.TestCase):
         self.assertEqual(4096, content.utf16_units(content.render_text(post)))
         content.validate_catalog(self.wrap(post), ROOT)
         post["author"] = "А"
-        self.assertTrue(content.render_text(post).endswith("\n— А"))
+        self.assertTrue(content.render_text(post).endswith("\n– А"))
         with self.assertRaisesRegex(content.ValidationError, "4096"):
             content.validate_catalog(self.wrap(post), ROOT)
         post.update(text="Пример", author=None)
         self.assertEqual("Пример", content.render_text(post))
+
+    def test_owner_en_dash_in_rendered_text_and_author_without_catalog_mutation(self):
+        post = self.sample()
+        post.update(text="Путь — это шаг за шагом и слово-поддержка – здесь.",
+                    author="Автор — псевдоним")
+        before = content.content_digest(post)
+        self.assertEqual("Путь – это шаг за шагом и слово-поддержка – здесь.\n– Автор – псевдоним",
+                         content.render_text(post))
+        self.assertEqual(before, content.content_digest(post))
+        self.assertIn("—", post["text"])
 
 
 class MediaTests(unittest.TestCase):

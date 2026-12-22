@@ -98,9 +98,14 @@ def utf16_units(text: str) -> int:
 
 
 def render_text(post: dict) -> str:
-    """Plain text only; match legacy author formatting without invented author."""
-    return "\n".join(part for part in (post["text"],
-                                    f"— {post['author']}" if post["author"] else "")
+    """Plain text; owner requests en dash in delivered text and author line.
+
+    Keep stored text/IDs/digests unchanged. Normalize typography only when
+    constructing the displayed payload (also used for new card rendering).
+    """
+    return "\n".join(part.replace("—", "–")
+                     for part in (post["text"],
+                                  f"– {post['author']}" if post["author"] else "")
                      if part)
 
 
