@@ -21,6 +21,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 from telegram_bot import content, daily_rotation, media_render, scheduler
+from telegram_bot.private_object_plan import SnapshotObjects
 from PIL import Image, ImageDraw
 
 
@@ -127,6 +128,19 @@ def check():
             Path(v["media"]).name for v in variants}
         for v in variants:
             assert sha((pinned/v["media"]).read_bytes()) == v["media_sha256"]
+        # TASK-013A: use the real local snapshot manifest, not an invented
+        # provider response. Each read plan addresses only the pinned objects.
+        objects = SnapshotObjects.from_pinned_manifest(
+            (pinned/"manifest.json").read_bytes(), manifest_id)
+        plain = objects.plan_read(kind="plain")
+        assert plain.selected_media is None
+        plain.catalog.verify_bytes((pinned/"content/posts.json").read_bytes())
+        plain.variants.verify_bytes((pinned/"variants.json").read_bytes())
+        for v in variants:
+            selected = objects.plan_read(kind=v["variant_type"],
+                variant_id=v["variant_id"], expected_media_digest=v["media_sha256"])
+            selected.selected_media.verify_bytes((pinned/v["media"]).read_bytes())
+            assert selected.bytes_to_read < objects.staging_bytes
         result = {
             "status": "pass", "fixture_only": True, "publication_enabled": False,
             "legacy_catalog_unchanged": before == sha((ROOT/"content/posts.json").read_bytes()),
@@ -136,6 +150,9 @@ def check():
             "duration_range_seconds": [min(v["duration_seconds"] for v in variants if v["audio_approved"]),
                                       max(v["duration_seconds"] for v in variants if v["audio_approved"])],
             "pinned_readback": True,
+            "private_object_read_plans": 21,
+            "staging_bytes": objects.staging_bytes,
+            "plain_read_bytes": plain.bytes_to_read,
             "media_bytes": sum((pinned/v["media"]).stat().st_size for v in variants),
             "real_transport_calls": 0, "remote_writes": 0
         }
