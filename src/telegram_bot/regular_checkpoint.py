@@ -1,0 +1,183 @@
+"""TASK-023 compact daily checkpoint and immutable archive policy.
+No network entrypoint or commissioning on real refs. Global revision and chain
+are distinct from the daily projection's local event numbers.
+"""
+from __future__ import annotations
+
+import copy
+import random
+from datetime import date, timedelta
+from dataclasses import dataclass
+from . import state, scheduler, regular_text as rt, schedule_rules as rules
+from . import sharded_git_journal as journal
+from .state_store import StateStoreError, Snapshot, StateConflict
+
+CHECKPOINT = "regular/checkpoint.json"
+MAX_CHECKPOINT = 512 * 1024
+MAX_INDEX = 256 * 1024  # per bucket; ~1.8 million UUIDs across buckets at maximum
+MAX_LOCAL_EVENTS = 4 + 1 + 2 * 60
+MAX_GLOBAL_REVISION = 100_000_000
+FIELDS = {"format","revision","previous","pilot","day","commit","csv_sha256",
+          "events","index","last_confirmed","last_message_id","previous_archive"}
+
+def require(ok):
+    if not ok:
+        raise StateStoreError("regular checkpoint not verified; HOLD")
+
+def encode(value):
+    raw = journal._encode(value)
+    require(len(raw) <= MAX_CHECKPOINT)
+    return raw
+
+def chain(raw): return rt.digest(raw)
+
+def bucket(post_id): return state._uuid(post_id).replace("-", "")[:2]
+
+def index_path(key): return "regular/index/" + key + ".json"
+
+def archive_path(day): return "regular/archive/" + day + ".json"
+
+def _date(value):
+    require(type(value) is str and date.fromisoformat(value).isoformat()==value)
+
+def projection(record):
+    require(type(record) is dict and set(record)==FIELDS and type(record["format"]) is int and record["format"]==1)
+    require(type(record["revision"]) is int and 4<=record["revision"]<=MAX_GLOBAL_REVISION)
+    state._sha(record["previous"],state.HEX64)
+    _date(record["day"])
+    require(type(record["pilot"]) is list and len(record["pilot"])==4)
+    require(type(record["events"]) is list and len(record["events"])<=MAX_LOCAL_EVENTS-4)
+    require(type(record["index"]) is dict and len(record["index"])<=256)
+    for k,v in record["index"].items():
+        require(type(k) is str and len(k)==2 and all(c in "0123456789abcdef" for c in k))
+        state._sha(v,state.HEX64)
+    if record["previous_archive"] is not None:
+        a=record["previous_archive"]
+        require(type(a) is dict and set(a)=={"day","sha256"})
+        _date(a["day"]); require(a["day"]<record["day"]);state._sha(a["sha256"],state.HEX64)
+    current=state.initial_state(record["pilot"][0]["cycle_id"])
+    for event in record["pilot"]+record["events"]:
+        state._apply(current,event)
+    pilot_day=rt._check_regular_history(current)
+    require(record["revision"]>=current["revision"])
+    require(record["day"]>=pilot_day)
+    if record["events"]:
+        require(record["events"][0]["action"]=="schedule_day" and record["events"][0]["date"]==record["day"])
+        require(sum(e["action"]=="schedule_day" for e in record["events"])==1)
+        state._sha(record["commit"],state.HEX40);state._sha(record["csv_sha256"],state.HEX64)
+        require(all(a["content_commit"]==record["commit"] and bucket(a["post_id"]) in record["index"] for a in record["events"][0]["assignments"]))
+    else:
+        require(record["day"]==pilot_day and record["commit"] is None and record["csv_sha256"] is None)
+    state._at(record["last_confirmed"])
+    require(type(record["last_message_id"]) is int and record["last_message_id"]>0)
+    require(state._at(record["last_confirmed"])>=state._at(current["last_confirmed_at"]))
+    require(record["last_message_id"]>=max(a["message_id"] for s in current["plan_slots"] for a in s["attempts"] if a["message_id"] is not None))
+    return current
+
+def decode(raw):
+    record=journal._decode(raw,MAX_CHECKPOINT)
+    projection(record)
+    return record
+
+def commission(pilot_files, witness):
+    """Pure conversion, not an automatic recovery or real migration."""
+    current=journal.read(pilot_files,witness=witness)
+    day=rt.pilot_prefix(current)
+    require(current["revision"]==4)
+    record={"format":1,"revision":4,"previous":witness.chain,"pilot":current["journal"],
+            "day":day,"commit":None,"csv_sha256":None,"events":[],"index":{},
+            "last_confirmed":current["last_confirmed_at"],
+            "last_message_id":current["plan_slots"][0]["attempts"][-1]["message_id"],
+            "previous_archive":None}
+    projection(record)
+    return record
+
+def read_index(record,key,raw):
+    if key not in record["index"]:
+        require(raw is None)
+        return set()
+    require(type(raw) is bytes and chain(raw)==record["index"][key])
+    ids=journal._decode(raw,MAX_INDEX)
+    require(type(ids) is list and all(bucket(i)==key for i in ids) and ids==sorted(set(ids)))
+    return set(ids)
+
+@dataclass(frozen=True)
+class Change:
+    before_digest: str
+    record: dict
+    additions: dict[str,bytes]
+
+def _change(old,new,extra):
+    new["revision"]=old["revision"]+1
+    new["previous"]=chain(encode(old))
+    projection(new)
+    return Change(chain(encode(old)),new,{CHECKPOINT:encode(new),**extra})
+
+def rollover(record,bundle,root,*,at,run_id,read_blob):
+    """Archive old checkpoint + update only touched index buckets atomically.
+    Existing planned-but-unsent slots are retired without reuse on rollover.
+    Uncertain attempts and rejections demand operator reconciliation.
+    """
+    current=projection(record)
+    at=scheduler._utc(at)
+    require(bundle.day==rules.local_day(at) and bundle.day>record["day"])
+    require(not any(s["status"] in {"reserved","unknown","rejected"} for s in current["plan_slots"]))
+    require(not any(e["action"]=="reject" for e in record["events"]))
+    # Cross-midnight receipt means skip that entire next day rather than lose
+    # conservative hourly/daily counts in the compact projection.
+    require(bundle.day>rules.local_day(state._at(record["last_confirmed"])))
+    catalog=bundle.catalog(root)
+    excluded={rt.text_key(rt.PILOT_TEXT),rt.text_key(rt.KNOWN_LEGACY_LAST)}
+    keys={bucket(p["id"]) for p in catalog["posts"]}
+    prior={k:read_index(record,k,read_blob(index_path(k))) for k in sorted(keys)}
+    used=set().union(*prior.values())
+    posts=[p for p in catalog["posts"] if p["id"] not in used and rt.text_key(p["text"]) not in excluded]
+    seed=rt.bundle_seed(bundle)
+    random.Random(seed).shuffle(posts)
+    base=state.initial_state(record["pilot"][0]["cycle_id"])
+    for e in record["pilot"]: state._apply(base,e)
+    earliest=state._at(record["last_confirmed"])+timedelta(seconds=rt.profile()["min_interval_seconds"])
+    # Do not silently schedule from a future timestamp; wait for guard to pass.
+    require(at>=earliest)
+    planned=scheduler.build_day_plan(base,{"schema_version":1,"posts":posts},[],root,
+                                    content_commit=bundle.commit,profile=rt.profile(),seed=seed,at=at,run_id=run_id)
+    event=planned["journal"][-1]
+    require(bool(event["assignments"]))
+    require(record["revision"]+1+2*len(event["assignments"])<=MAX_GLOBAL_REVISION)
+    old_raw=encode(record)
+    extra={archive_path(record["day"]):old_raw}
+    require(read_blob(archive_path(record["day"])) is None)
+    new=copy.deepcopy(record)
+    new.update(day=bundle.day,commit=bundle.commit,csv_sha256=bundle.sha256,
+               events=[event],previous_archive={"day":record["day"],"sha256":chain(old_raw)})
+    touched=set()
+    for a in event["assignments"]:
+        k=bucket(a["post_id"]); require(a["post_id"] not in prior[k]);prior[k].add(a["post_id"]);touched.add(k)
+    for k in touched:
+        raw=journal._encode(sorted(prior[k]));require(len(raw)<=MAX_INDEX)
+        new["index"][k]=chain(raw);extra[index_path(k)]=raw
+    return _change(record,new,extra)
+
+def check_bundle(record,bundle,root):
+    require((record["day"],record["commit"],record["csv_sha256"])==(bundle.day,bundle.commit,bundle.sha256))
+    return bundle.catalog(root)
+
+def append(record,candidate):
+    current=projection(record)
+    state.validate_transition(current,candidate)
+    event=candidate["journal"][-1]
+    require(event["action"] in {"reserve_scheduled","confirm","reject","unknown","expire"})
+    require(len(candidate["journal"])<=MAX_LOCAL_EVENTS)
+    require(not any(s["status"]=="rejected" for s in current["plan_slots"]) or event["action"]=="expire")
+    require(all(len(s["attempts"])<=1 for s in candidate["plan_slots"]))
+    new=copy.deepcopy(record)
+    if event["action"]=="reserve_scheduled":
+        require(not any(e["action"]=="reject" for e in record["events"]))
+        require(rules.local_day(state._at(event["at"]))==record["day"])
+        require(state._at(event["at"])-state._at(record["last_confirmed"])>=timedelta(seconds=rt.profile()["min_interval_seconds"]))
+        require(len(candidate["journal"])<MAX_LOCAL_EVENTS and record["revision"]+2<=MAX_GLOBAL_REVISION)
+    if event["action"]=="confirm":
+        require(event["message_id"]>record["last_message_id"])
+        new.update(last_confirmed=event["confirmed_at"],last_message_id=event["message_id"])
+    new["events"].append(event)
+    return _change(record,new,{})

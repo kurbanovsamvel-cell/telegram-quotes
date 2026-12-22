@@ -1,0 +1,162 @@
+"""TASK-022 offline regular-text policy; no credentials, workflow or network.
+
+A validated, owner-pinned daily CSV becomes an immutable text-only catalog.
+A confirmed pilot is retained as the first four journal events. No state reset
+or automatic repetition. Production snapshot transport and checkpointing are
+separate release gates.
+"""
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+import random
+from uuid import UUID, uuid5
+
+from . import content, scheduler, state, schedule_rules as rules, remote_sharded_trial as pilot
+from .live_text_trial import TEXT as PILOT_TEXT
+from .telegram_client import prepare_publication
+
+POST_COUNT = 100
+MAX_CSV_BYTES = 256 * 1024
+NAMESPACE = UUID("b1d49a89-e954-47cb-b969-89ab2f1e8d92")
+KNOWN_LEGACY_LAST = "Любовь – единственный ответ на человеческое одиночество"
+
+
+class RegularError(ValueError):
+    """Fixed diagnostic. No raw text or credentials."""
+
+
+def check(ok, reason="regular text policy not verified; HOLD"):
+    if not ok:
+        raise RegularError(reason)
+
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+
+def text_key(text):
+    return content.normalized_text(text.replace("—", "–"))
+
+
+def stable_id(text):
+    return str(uuid5(NAMESPACE, text_key(text)))
+
+
+@dataclass(frozen=True)
+class ApprovedTextBundle:
+    day: str
+    commit: str
+    sha256: str
+    raw: bytes
+
+    def catalog(self, root: Path):
+        """Revalidate exact bytes at every use. The caller must attest approval
+        and actual Git commit lookup before constructing this offline descriptor.
+        """
+        check(type(self.raw) is bytes and 0 < len(self.raw) <= MAX_CSV_BYTES)
+        check(digest(self.raw) == self.sha256, "daily CSV digest mismatch")
+        try:
+            check(date.fromisoformat(self.day).isoformat() == self.day)
+            scheduler._sha(self.commit, 40)
+            rows = list(csv.reader(io.StringIO(self.raw.decode("utf-8"), newline=""),
+                                   delimiter=";", strict=True))
+        except (ValueError, UnicodeError, csv.Error):
+            raise RegularError("invalid approved daily text bundle") from None
+        check(len(rows) == POST_COUNT, "daily CSV must contain exactly 100 rows")
+        posts = []
+        seen = set()
+        for row in rows:
+            check(len(row) == 2 and row[1] == "", "only original unattributed text is allowed")
+            text = row[0]
+            key = text_key(text)
+            check(bool(key) and text == text.strip() and "—" not in text and "\n" not in text and "\r" not in text)
+            check(key not in seen, "duplicate daily text")
+            seen.add(key)
+            posts.append({"id": stable_id(text), "type":"text", "text":text, "author":None,
+                          "source":"Оригинальная редакционная фраза проекта; не цитата известного автора.",
+                          "attribution_status":"unverified", "status":"approved", "tags":[],
+                          "media":None, "cta_policy":"never"})
+        catalog = {"schema_version":1,"posts":posts}
+        content.validate_catalog(catalog, root)
+        for post in posts:
+            # Validates exact rendered payload length/link policy and absence of media.
+            prepare_publication(catalog, root, post_id=post["id"], cta_planned=False)
+        return catalog
+
+
+def bundle_seed(bundle):
+    return int.from_bytes(hashlib.sha256((bundle.day+":"+bundle.sha256).encode()).digest()[:8],"big") & ((1<<63)-1)
+
+
+def profile():
+    p = rules.profile_defaults()
+    p.update(daily_limit=60, cta_percent=0, max_branded_cards_per_day=0,
+             max_branded_videos_per_day=0)
+    return p
+
+
+def pilot_prefix(current):
+    """Require the genuine shape of a confirmed single pilot, without reset.
+
+    Actual immutable commit and anchor are separately verified by the GitHub
+    transport. This pure function checks the prefix, not external authenticity.
+    """
+    state.validate_state(current)
+    check(current["schema_version"] == state.SCHEDULE_SCHEMA_VERSION and current["revision"] >= 4)
+    events = current["journal"][:4]
+    check([x["action"] for x in events] == ["upgrade_schedule","schedule_day","reserve_scheduled","confirm"])
+    prefix = state.initial_state(current["initial_cycle_id"])
+    for event in events:
+        state._apply(prefix,event)
+    pilot._pilot(prefix)
+    slot = prefix["plan_slots"][0]
+    check(slot["status"] == "confirmed")
+    check(current["cycle_id"] == prefix["cycle_id"], "cycle reset not allowed")
+    return events[1]["date"]
+
+
+def _check_regular_history(current):
+    start_day = pilot_prefix(current)
+    assigned = set()
+    for e in current["journal"][4:]:
+        action = e["action"]
+        check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
+              "unsupported regular event")
+        if action == "schedule_day":
+            check(e["date"] > start_day and e["profile"] == profile())
+            for a in e["assignments"]:
+                check(a["variant_type"] == "plain" and not a["cta_planned"] and a["media_sha256"] is None)
+                check(a["post_id"] not in assigned)
+                assigned.add(a["post_id"])
+    for s in current["plan_slots"]:
+        check(len(s["attempts"]) <= 1, "automatic retry forbidden")
+    return start_day
+
+
+def plan_day(current, bundle, root, *, at, run_id):
+    """One deterministic plan per new Moscow day, max 60; no backfilling pilot day."""
+    pilot_day = _check_regular_history(current)
+    at = scheduler._utc(at)
+    day = rules.local_day(at)
+    check(type(bundle) is ApprovedTextBundle and bundle.day == day and day > pilot_day,
+          "no approved snapshot for the new Moscow day")
+    check(not any(e["action"] == "schedule_day" and e["date"] == day for e in current["journal"]),
+          "day already planned; retain existing plan")
+    check(not any(s["status"] in {"reserved","unknown"} for s in current["plan_slots"]),
+          "unresolved attempt blocks planning")
+    # Earlier posts use deterministic text-derived UUIDs. The historic pilot
+    # had a different UUID, so also exclude its exact normalized text and the
+    # last owner-verified legacy text. No claim of semantic deduplication.
+    excluded = {text_key(PILOT_TEXT), text_key(KNOWN_LEGACY_LAST)}
+    catalog = bundle.catalog(root)
+    posts = [p for p in catalog["posts"] if text_key(p["text"]) not in excluded]
+    seed = bundle_seed(bundle)
+    random.Random(seed).shuffle(posts)
+    return scheduler.build_day_plan(current, {"schema_version":1,"posts":posts}, [], root,
+                                    content_commit=bundle.commit, profile=profile(), seed=seed,
+                                    at=at, run_id=run_id)

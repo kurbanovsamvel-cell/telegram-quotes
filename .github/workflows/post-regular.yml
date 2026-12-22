@@ -1,0 +1,89 @@
+name: Regular text publisher
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Read-only inspection or explicitly authorized journal commissioning
+        required: true
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - commission
+      release_sha:
+        description: Exact reviewed main commit
+        required: true
+        type: string
+      start_day:
+        description: Moscow date of first approved pack (YYYY-MM-DD)
+        required: true
+        type: string
+      ruleset_updated:
+        description: Exact updated_at of owner-verified Protect bot-state ruleset
+        required: true
+        type: string
+      confirmation:
+        description: For commission only, type COMMISSION REGULAR
+        required: false
+        type: string
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: post-quote
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'inspect'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: PYTHONPATH=src python3 -m telegram_bot.live_regular
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REG_MODE: inspect
+          REG_RELEASE_SHA: ${{ inputs.release_sha }}
+          REG_START_DAY: ${{ inputs.start_day }}
+          REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
+  commission:
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' && inputs.mode == 'commission' && inputs.confirmation == 'COMMISSION REGULAR'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: PYTHONPATH=src python3 -m telegram_bot.live_regular
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REG_MODE: commission
+          REG_RELEASE_SHA: ${{ inputs.release_sha }}
+          REG_START_DAY: ${{ inputs.start_day }}
+          REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
+          REG_CONFIRM: ${{ inputs.confirmation }}
+  tick:
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.event_name == 'schedule' && startsWith(vars.TELEGRAM_REGULAR_RELEASE_024, format('{0}:', github.sha))
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: PYTHONPATH=src python3 -m telegram_bot.live_regular
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          REG_MODE: tick
+          REGULAR_RELEASE: ${{ vars.TELEGRAM_REGULAR_RELEASE_024 }}
