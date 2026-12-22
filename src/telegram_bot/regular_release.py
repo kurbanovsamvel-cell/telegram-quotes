@@ -63,9 +63,7 @@ def daily_ready(files,day,root):
     if raw is None:
         return None
     a=journal._decode(raw,4096)
-    require(type(a) is dict and set(a)=={"format","day","csv_sha256","approved","text_only"})
-    require(type(a["format"]) is int and a["format"]==1 and a["approved"] is True and a["text_only"] is True)
-    cp._date(a["day"]);cp.state._sha(a["csv_sha256"],cp.state.HEX64)
+    gh.validate_approval(a)
     require(a["day"]<=day)
     if a["day"]<day:
         return None

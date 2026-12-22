@@ -10,7 +10,7 @@ from pathlib import Path
 import random
 from uuid import UUID, uuid4, uuid5
 
-from . import content, state
+from . import content, state, video_policy
 from . import schedule_rules as rules
 from .schedule_rules import ScheduleError, profile_defaults
 from .service import PublisherService, PublishError, _verified, system_failure_blocked
@@ -80,7 +80,7 @@ def validate_variants(variants, catalog):
         if kind == "card":
             if duration is not None or value["audio_approved"]:
                 raise ScheduleError("card cannot have video metadata")
-        elif type(duration) not in (float, int) or not 5 <= duration <= 7:
+        elif not video_policy.valid_duration(duration):
             # Bad duration is not eligible regardless of status.
             continue
         if (value["status"] != "approved" or not all(value[k] for k in (

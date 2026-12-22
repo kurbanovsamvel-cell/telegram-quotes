@@ -8,7 +8,7 @@ from __future__ import annotations
 import base64
 import re
 from dataclasses import dataclass
-from . import remote_state as remote, regular_checkpoint as cp, regular_text as rt
+from . import remote_state as remote, regular_checkpoint as cp, regular_text as rt, regular_media as media
 from . import sharded_git_journal as journal
 from .state_store import Snapshot, StateStoreError, StateConflict
 
@@ -33,11 +33,11 @@ obj,sha,repo=remote._object,remote._sha,remote._repository
 require=cp.require
 
 def _path(path):
-    return type(path) is str and (path in {cp.CHECKPOINT,ANCHOR,CSV,APPROVAL} or
+    return type(path) is str and (path in {cp.CHECKPOINT,ANCHOR,CSV,APPROVAL,media.VARIANTS} or
         re.fullmatch(r"regular/(?:index/[0-9a-f]{2}|archive/\d{4}-\d{2}-\d{2})\.json",path) is not None)
 
 def _write_path(branch,path):
-    return path==ANCHOR if branch==WITNESS else branch==STATE and _path(path) and path not in {ANCHOR,CSV,APPROVAL}
+    return path==ANCHOR if branch==WITNESS else branch==STATE and _path(path) and path not in {ANCHOR,CSV,APPROVAL,media.VARIANTS}
 
 def _validate_anchor(raw):
     a=journal._decode(raw,4096)
@@ -90,8 +90,8 @@ def allowed(query,variables):
     except Exception: return False
 
 class GitHubFiles:
-    def __init__(self,execute):
-        require(callable(execute));self._execute=execute
+    def __init__(self,execute,media_reader=None):
+        require(callable(execute));self._execute=execute;self.media_reader=media_reader
 
     def _call(self,q,v,field):
         require(allowed(q,v))
@@ -134,12 +134,27 @@ class GitHubFiles:
         require(self.head(branch)==oid)
         return oid
 
+def validate_approval(a):
+    require(type(a) is dict and type(a.get("format")) is int and a.get("approved") is True)
+    common={"format","day","csv_sha256","approved","text_only"}
+    if a["format"]==1:
+        require(set(a)==common and a["text_only"] is True)
+    else:
+        require(a["format"]==2 and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
+        cp.state._sha(a["variants_sha256"],cp.state.HEX64)
+    cp._date(a["day"]);cp.state._sha(a["csv_sha256"],cp.state.HEX64)
+
 def _bundle_at(files,oid,day,root):
     raw=files.blob(oid,CSV)
     approval=journal._decode(files.blob(oid,APPROVAL),4096)
-    require(type(approval) is dict and set(approval)=={"format","day","csv_sha256","approved","text_only"})
-    require(type(approval["format"]) is int and approval["format"]==1 and approval["day"]==day and approval["approved"] is True and approval["text_only"] is True)
-    bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
+    validate_approval(approval)
+    require(approval["day"]==day)
+    if approval["format"]==1:
+        bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
+    else:
+        bundle=media.ApprovedMediaBundle(day,oid,approval["csv_sha256"],raw,
+            approval["variants_sha256"],files.blob(oid,media.VARIANTS))
+        bundle.variants(root)
     bundle.catalog(root)
     return bundle
 
@@ -191,6 +206,9 @@ class RegularStore:
         require(self.files.head(CONTENT)==bundle.commit)
         verified=approved_bundle(self.files,bundle.day,root)
         require(verified==bundle)
+        if isinstance(bundle,media.ApprovedMediaBundle):
+            require(callable(self.files.media_reader))
+            bundle.materialize(root,self.files.media_reader)
         change=cp.rollover(v.record,bundle,root,at=at,run_id=run_id,
                            read_blob=lambda p:self.files.blob(v.state_head,p))
         return self._save(v,change)
@@ -213,8 +231,12 @@ def make_approval(bundle,root,*,owner_approved):
     and editorial review. This does not publish or grant branch permissions."""
     require(owner_approved is True)
     bundle.catalog(root)
-    return journal._encode({"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,
-                            "approved":True,"text_only":True})
+    a={"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,"approved":True,"text_only":True}
+    if isinstance(bundle,media.ApprovedMediaBundle):
+        bundle.variants(root)
+        a.update(format=2,text_only=False,variants_sha256=bundle.variants_sha256)
+    validate_approval(a)
+    return journal._encode(a)
 
 def day_tick(store,bundle,root,*,clock,client,run_id):
     """Single scheduler tick with pinned bytes; injected client, no auto plan.
@@ -234,8 +256,19 @@ def day_tick(store,bundle,root,*,clock,client,run_id):
             candidate=cp.state.expire_slot(snapshot.state,slot_id=slot["slot_id"],at=cp.state._utc(now),run_id=run_id)
             snapshot=store.compare_and_swap(snapshot.sha,candidate)
         return rt.scheduler.TickResult("idle")
+    variants=media.variant_list(bundle,root)
+    if variants:
+        from datetime import timedelta
+        # Fetch only candidate media before any reservation; near-future slots
+        # account for clock movement during the bounded fetch.
+        ids={s["assignment"]["variant_id"] for s in snapshot.state["plan_slots"]
+             if s["status"]=="planned" and s["assignment"]["variant_type"]!="plain"
+             and rt.rules.parse_at(s["planned_at"])<=now+timedelta(minutes=8)
+             and rt.rules.parse_at(s["planned_at"])+timedelta(seconds=s["profile"]["max_lateness_seconds"])>=now}
+        require(callable(store.files.media_reader))
+        bundle.materialize(root,store.files.media_reader,ids=ids)
     return rt.scheduler.Scheduler(store=store,client=client,clock=clock).tick(
-        catalog,[],root,content_commit=bundle.commit,run_id=run_id)
+        catalog,variants,root,content_commit=bundle.commit,run_id=run_id)
 
 class RegularGraphQLExecutor:
     """Fixed HTTPS endpoint; real factory allowed only by explicit release gate."""

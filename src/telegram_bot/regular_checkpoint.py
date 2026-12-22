@@ -8,7 +8,7 @@ import copy
 import random
 from datetime import date, timedelta
 from dataclasses import dataclass
-from . import state, scheduler, regular_text as rt, schedule_rules as rules
+from . import state, scheduler, regular_text as rt, regular_media as media, schedule_rules as rules
 from . import sharded_git_journal as journal
 from .state_store import StateStoreError, Snapshot, StateConflict
 
@@ -139,8 +139,22 @@ def rollover(record,bundle,root,*,at,run_id,read_blob):
     earliest=state._at(record["last_confirmed"])+timedelta(seconds=rt.profile()["min_interval_seconds"])
     # Do not silently schedule from a future timestamp; wait for guard to pass.
     require(at>=earliest)
-    planned=scheduler.build_day_plan(base,{"schema_version":1,"posts":posts},[],root,
-                                    content_commit=bundle.commit,profile=rt.profile(),seed=seed,at=at,run_id=run_id)
+    variants=media.variant_list(bundle,root)
+    variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
+    profile=rt.media_profile() if isinstance(bundle,media.ApprovedMediaBundle) else rt.profile()
+    if variants:
+        # Maximize use of approved media without exceeding available slots.
+        # Shuffle the chosen posts again so branded formats are not clustered.
+        slots=len(scheduler._day_slots(base,profile,at,random.Random(seed)))
+        branded={v["post_id"] for v in variants}
+        chosen=([p for p in posts if p["id"] in branded]+
+                [p for p in posts if p["id"] not in branded])[:slots]
+        random.Random(seed ^ 0x4D45444941).shuffle(chosen)
+        posts=chosen
+        variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
+
+    planned=scheduler.build_day_plan(base,{"schema_version":1,"posts":posts},variants,root,
+                                    content_commit=bundle.commit,profile=profile,seed=seed,at=at,run_id=run_id)
     event=planned["journal"][-1]
     require(bool(event["assignments"]))
     require(record["revision"]+1+2*len(event["assignments"])<=MAX_GLOBAL_REVISION)

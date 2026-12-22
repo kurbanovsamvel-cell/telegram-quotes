@@ -1,4 +1,4 @@
-"""TASK-024 release candidate. GitHub only, text only, no automatic repair.
+"""TASK-024 release candidate. GitHub only, approved text and media, no automatic repair.
 The schedule is inert without an exact owner-set release/date variable.
 """
 from __future__ import annotations
@@ -9,12 +9,13 @@ import os
 import re
 import ssl
 import subprocess
+from tempfile import TemporaryDirectory
 from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
 from . import live_text_trial as pilot, regular_github as gh, regular_release as release
-from . import regular_checkpoint as cp, schedule_rules as rules, content
+from . import regular_checkpoint as cp, schedule_rules as rules, content, regular_media as media
 from .https_adapters import TelegramHttpsTransport
 from .telegram_client import TelegramClient
 
@@ -118,7 +119,14 @@ class TextOnlyTransport:
         require(request.url.endswith("/sendMessage"))
         return self.transport.send(request)
 
+class ApprovedTransport:
+    def __init__(self,transport): self.transport=transport
+    def send(self,request):
+        require(request.url.endswith(("/sendMessage","/sendPhoto","/sendVideo")))
+        return self.transport.send(request)
+
 def main():
+    workspace=None
     stage="CHECKOUT"
     try:
         root=Path(__file__).resolve().parents[2]
@@ -127,12 +135,20 @@ def main():
         token=os.environ.get("GH_TOKEN","")
         executor=gh.RegularGraphQLExecutor(token=token,factory=http.client.HTTPSConnection,live_release=True).execute
         stage="PREFLIGHT";preflight(checkout,mode,updated,lambda p:get(p,token))
-        files=gh.GitHubFiles(executor)
+        files=gh.GitHubFiles(executor,media_reader=lambda commit,path:media.raw_read(commit,path,factory=http.client.HTTPSConnection,live_release=True))
+        workspace=TemporaryDirectory(prefix="telegram-approved-")
+        root=Path(workspace.name)
         stage="CONTENT_REF";files.head(gh.CONTENT)
-        if mode in {"inspect","commission"}:
+        if mode=="inspect":
+            stage="READY_JOURNAL";v=gh.RegularStore(files)._read()
+            require(v.record["last_message_id"]>=release.PILOT_MESSAGE)
+            stage="INSPECT_CONTENT";bundle=release.daily_ready(files,start.isoformat(),root)
+            require(bundle is not None)
+            if isinstance(bundle,media.ApprovedMediaBundle):
+                bundle.materialize(root,files.media_reader)
+            print("PASS: ready journal and approved content verified; no writes.");return 0
+        if mode=="commission":
             stage="PILOT_VERIFIED";record=release.inspect_pilot(files,executor)
-            if mode=="inspect":
-                print("PASS: confirmed pilot and protected refs verified; no writes.");return 0
             stage="COMMISSION_RATE";rate_guard(executor)
             stage="COMMISSION";release.commission_verified(files,record,expected_state=release.STATE_HEAD,
                   expected_witness=release.WITNESS_HEAD,owner_confirmed=True)
@@ -160,21 +176,23 @@ def main():
         due=[s for s in current["plan_slots"] if s["status"] in {"planned","rejected"}
              and rules.parse_at(s["planned_at"])<=now()]
         if not due:
-            print("IDLE: no due text slot.");return 0
+            print("IDLE: no due slot.");return 0
         stage="TICK_QUOTA";rate_guard(executor)
         stage="TARGET_VERIFIED";bot=os.environ.get("BOT_TOKEN","");target=os.environ.get("CHANNEL_ID","")
         pilot.verify_target(bot,target)
-        client=TelegramClient(token=bot,target=target,transport=TextOnlyTransport(
+        client=TelegramClient(token=bot,target=target,transport=ApprovedTransport(
             TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True)))
         stage="TICK";result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=str(uuid4()))
         if result.status=="confirmed":
-            print("CONFIRMED: regular text, message_id =",result.outcome.message_id);return 0
+            print("CONFIRMED: regular publication, message_id =",result.outcome.message_id);return 0
         if result.status in {"idle","deferred"}:
-            print("IDLE: no eligible text slot.");return 0
+            print("IDLE: no eligible slot.");return 0
         print("HOLD: no further sends without review.");return 2
     except Exception:
         print("HOLD: regular runtime at "+stage+"; inspect journal and witness; do not retry an uncertain send.")
         return 1
+    finally:
+        if workspace is not None: workspace.cleanup()
 
 if __name__=="__main__":
     raise SystemExit(main())

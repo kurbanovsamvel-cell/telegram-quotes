@@ -19,7 +19,7 @@ import tempfile
 import wave
 import warnings
 
-from . import content
+from . import content, video_policy
 
 SIZE = 1080
 FPS = 24
@@ -267,8 +267,8 @@ def _duration(value):
         number = Decimal(str(value))
     except (InvalidOperation, ValueError):
         raise MediaError("invalid media duration") from None
-    if not number.is_finite() or not Decimal(5) <= number <= Decimal(7):
-        raise MediaError("duration must be from 5 through 7 seconds")
+    if not number.is_finite() or not (Decimal(5) <= number <= Decimal(7) or Decimal("14.95") <= number <= Decimal("15.05")):
+        raise MediaError("duration must be legacy 5–7 seconds or 15 seconds")
     return number
 
 
@@ -288,6 +288,33 @@ def _check_audio(raw: bytes, duration: int) -> None:
         raise
     except Exception:
         raise MediaError("invalid local WAV audio") from None
+
+
+def normalize_soundtrack(raw: bytes, suffix: str, duration: int, *, scratch_root: Path) -> bytes:
+    """Offline decode only local bounded MP3, M4A or WAV; never infer public rights."""
+    if not video_policy.valid_render_request(duration) or type(raw) is not bytes or not 0 < len(raw) <= MAX_AUDIO_BYTES:
+        raise MediaError("invalid soundtrack request")
+    if suffix == ".wav":
+        _check_audio(raw,duration)
+        return raw
+    demuxer={".mp3":"mp3",".m4a":"mov"}.get(suffix)
+    if demuxer is None:
+        raise MediaError("unsupported soundtrack format")
+    with tempfile.TemporaryDirectory(prefix="audio-",dir=scratch_root) as tmp:
+        cwd=Path(tmp);_check_toolchain(cwd)
+        source=cwd/("source"+suffix);source.write_bytes(raw)
+        extra=["-enable_drefs","0","-use_absolute_path","0"] if demuxer=="mov" else []
+        _run(FFMPEG,["-nostdin","-v","error","-xerror","-n","-threads","2",
+            "-protocol_whitelist","file,pipe","-f",demuxer,*extra,"-i",source.name,
+            "-map","0:a:0","-vn","-t",str(duration),"-ar","44100","-ac","2",
+            "-c:a","pcm_s16le","-map_metadata","-1","-map_chapters","-1",
+            "-fs","3000000","-f","wav","audio.wav"],cwd)
+        path=cwd/"audio.wav"
+        if not path.is_file() or not 0<path.stat().st_size<=3_000_000:
+            raise MediaError("decoded soundtrack exceeds budget")
+        data=path.read_bytes()
+        _check_audio(data,duration)
+        return data
 
 
 def _probe_video(path: Path, cwd: Path) -> MediaInspection:
@@ -310,7 +337,7 @@ def _probe_video(path: Path, cwd: Path) -> MediaInspection:
         duration = _duration(data["format"]["duration"])
         video_duration, audio_duration = _duration(video["duration"]), _duration(audio["duration"])
         frame_count = int(video["nb_frames"])
-        if (not 5*FPS <= frame_count <= 7*FPS or abs(Decimal(frame_count)/FPS-video_duration) > Decimal("0.001")
+        if (not video_policy.valid_frames(frame_count,FPS) or abs(Decimal(frame_count)/FPS-video_duration) > Decimal("0.001")
                 or abs(duration-video_duration) > Decimal("0.05")
                 or abs(video_duration-audio_duration) > Decimal("0.05")):
             raise MediaError("video frame count and stream durations disagree")
@@ -342,7 +369,7 @@ def _probe_video(path: Path, cwd: Path) -> MediaInspection:
         actual_audio = Decimal(len(pcm)) / Decimal(16000*bytes_per_frame)
         if abs(actual_audio-audio_duration) > Decimal("0.06"):
             raise MediaError("actual decoded audio duration mismatch")
-        return MediaInspection("video", SIZE, SIZE, float(duration), True)
+        return MediaInspection("video", SIZE, SIZE, float(video_duration), True)
     except MediaError:
         raise
     except Exception:
@@ -363,8 +390,8 @@ def inspect_video(raw: bytes, *, scratch_root: Path) -> MediaInspection:
 
 def render_video(card: bytes, audio: bytes, duration_seconds: int, *, scratch_root: Path) -> bytes:
     """Gently zoom the legible card over a locally approved PCM soundtrack."""
-    if type(duration_seconds) is not int or not 5 <= duration_seconds <= 7:
-        raise MediaError("requested video duration must be integer 5, 6, or 7")
+    if not video_policy.valid_render_request(duration_seconds):
+        raise MediaError("requested duration must be legacy 5, 6, 7 or new 15")
     inspect_card(card)
     _check_audio(audio, duration_seconds)
     with tempfile.TemporaryDirectory(prefix="render-", dir=scratch_root) as tmp:
