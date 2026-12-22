@@ -12,7 +12,7 @@ import ssl
 import time
 from typing import Callable
 
-from . import content, remote_state, telegram_client
+from . import content, remote_state, remote_sharded_trial, telegram_client
 from .state import decode_state, encode_state
 from .state_store import SHA, ZERO_SHA
 
@@ -145,6 +145,8 @@ class TelegramHttpsTransport:
 
 def _allowed_graphql(query, variables):
     """Defense in depth: no arbitrary query, target, mutation or file path."""
+    if query in (remote_sharded_trial.READ, remote_sharded_trial.CAS):
+        return remote_sharded_trial.allowed(query, variables)
     if query == remote_state.READ_QUERY:
         return variables == {"owner": remote_state.OWNER, "name": remote_state.REPO,
                              "ref": remote_state.REF}
