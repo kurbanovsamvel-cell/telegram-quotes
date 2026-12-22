@@ -1,0 +1,65 @@
+name: New bot – one text trial
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Inspect only, or publish exactly one approved text
+        required: true
+        type: choice
+        default: inspect
+        options:
+          - inspect
+          - publish
+      release_sha:
+        description: Exact approved main commit SHA
+        required: true
+        type: string
+      confirmation:
+        description: For publish only, type PUBLISH ONE TEXT
+        required: false
+        type: string
+      legacy_verified:
+        description: Confirm no new legacy posts, total today below 60 and last post at least 15 min ago
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: post-quote
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && inputs.mode == 'inspect'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: PYTHONPATH=src python3 -m telegram_bot.live_text_trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRIAL_MODE: inspect
+          TRIAL_RELEASE_SHA: ${{ inputs.release_sha }}
+  publish:
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && inputs.mode == 'publish' && inputs.confirmation == 'PUBLISH ONE TEXT' && inputs.legacy_verified
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: PYTHONPATH=src python3 -m telegram_bot.live_text_trial
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          TRIAL_MODE: publish
+          TRIAL_RELEASE_SHA: ${{ inputs.release_sha }}
+          TRIAL_CONFIRM: ${{ inputs.confirmation }}
+          TRIAL_LEGACY_VERIFIED: ${{ inputs.legacy_verified }}

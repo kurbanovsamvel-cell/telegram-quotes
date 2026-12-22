@@ -6,13 +6,14 @@ Production binding, credentials, permissions and activation require RELEASE.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import ssl
 import time
 from typing import Callable
 
-from . import content, remote_state, remote_sharded_trial, telegram_client
+from . import content, remote_state, remote_sharded_trial, github_trial_witness, telegram_client
 from .state import decode_state, encode_state
 from .state_store import SHA, ZERO_SHA
 
@@ -29,8 +30,9 @@ class WireError(ValueError):
 
 
 class _Wire:
-    def __init__(self, *, factory: Callable, offline_simulation: bool):
-        if offline_simulation is not True or not callable(factory):
+    def __init__(self, *, factory: Callable, offline_simulation: bool, live_release: bool = False):
+        if not ((offline_simulation is True and live_release is False and callable(factory)) or
+                (offline_simulation is False and live_release is True and factory is http.client.HTTPSConnection)):
             raise WireError("explicit simulation factory required")
         self._factory = factory
 
@@ -116,8 +118,8 @@ class _Wire:
 
 class TelegramHttpsTransport:
     """Transport for existing TelegramClient; supports legacy animation too."""
-    def __init__(self, *, factory: Callable, offline_simulation: bool = False):
-        self._wire = _Wire(factory=factory, offline_simulation=offline_simulation)
+    def __init__(self, *, factory: Callable, offline_simulation: bool = False, live_release: bool = False):
+        self._wire = _Wire(factory=factory, offline_simulation=offline_simulation, live_release=live_release)
 
     def __repr__(self):
         return "TelegramHttpsTransport(<redacted>)"
@@ -145,6 +147,8 @@ class TelegramHttpsTransport:
 
 def _allowed_graphql(query, variables):
     """Defense in depth: no arbitrary query, target, mutation or file path."""
+    if query in (github_trial_witness.READ, github_trial_witness.CAS):
+        return github_trial_witness.allowed(query, variables)
     if query in (remote_sharded_trial.READ, remote_sharded_trial.CAS):
         return remote_sharded_trial.allowed(query, variables)
     if query == remote_state.READ_QUERY:
@@ -182,10 +186,10 @@ def _allowed_graphql(query, variables):
 
 class GitHubGraphQLExecutor:
     """Fixed repository/state queries only; no general-purpose GitHub client."""
-    def __init__(self, *, token: str, factory: Callable, offline_simulation: bool = False):
+    def __init__(self, *, token: str, factory: Callable, offline_simulation: bool = False, live_release: bool = False):
         if type(token) is not str or not _GITHUB_TOKEN.fullmatch(token):
             raise WireError("invalid GitHub credential configuration")
-        self._wire = _Wire(factory=factory, offline_simulation=offline_simulation)
+        self._wire = _Wire(factory=factory, offline_simulation=offline_simulation, live_release=live_release)
         self._token = token
 
     def __repr__(self):

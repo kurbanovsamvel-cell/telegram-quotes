@@ -155,8 +155,9 @@ class GitHubShardedTrialStore:
     Refuse uncertainty, including mutation accepted but acknowledgement lost.
     Pilot capacity only, not a long-running schedule adapter.
     """
-    def __init__(self, *, execute, witness_store, offline_simulation=False):
-        _check(offline_simulation is True and callable(execute))
+    def __init__(self, *, execute, witness_store, offline_simulation=False, live_release=False):
+        _check(callable(execute) and ((offline_simulation is True and live_release is False) or
+                                     (offline_simulation is False and live_release is True)))
         self._execute, self._witness = execute, witness_store
 
     def _call(self, query, variables, field):
