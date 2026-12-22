@@ -127,3 +127,151 @@ class Tests(unittest.TestCase):
         responses[base+'/actions/workflows/460348097/runs?status=queued&per_page=1']={'total_count':0}
         responses[base+'/rules/branches/main']=[]
         with self.assertRaises(live.TrialError):live.preflight(release,get=lambda path:responses[path])
+
+class DiagnosticTests(unittest.TestCase):
+    """No socket, real credentials or writes: exercise the exact CLI entrypoint."""
+    def setUp(self):
+        import io
+        from contextlib import redirect_stdout
+        from types import SimpleNamespace
+        self.out = io.StringIO()
+        self.redirect = redirect_stdout(self.out)
+        self.redirect.__enter__()
+        self.addCleanup(self.redirect.__exit__, None, None, None)
+        self.release = "a"*40
+        self.secret = "NEVER_LOG_PRIVATE_FIXTURE_TOKEN"
+        self.dual = Dual()
+        self.env = {
+            "GITHUB_ACTIONS":"true", "GITHUB_REPOSITORY":live.REPO,
+            "GITHUB_REF":"refs/heads/main", "GITHUB_EVENT_NAME":"workflow_dispatch",
+            "GITHUB_RUN_ATTEMPT":"1",
+            "GITHUB_WORKFLOW_REF":live.REPO+"/.github/workflows/post-trial.yml@refs/heads/main",
+            "GITHUB_SHA":self.release, "TRIAL_RELEASE_SHA":self.release,
+            "TRIAL_MODE":"inspect", "GH_TOKEN":self.secret,
+        }
+        base = "/repos/"+live.REPO
+        self.base = base
+        self.responses = {
+            base+f"/rulesets/{live.RULESET}":{
+                "id":live.RULESET,"source":live.REPO,"target":"branch","enforcement":"active",
+                "updated_at":live.RULESET_UPDATED.isoformat(),
+                "conditions":{"ref_name":{"exclude":[],"include":["refs/heads/bot-state","refs/heads/bot-witness"]}},
+                "rules":[{"type":t} for t in ("deletion","non_fast_forward","required_linear_history")]},
+            base+"/rules/branches/main":[{"type":t} for t in ("deletion","non_fast_forward","pull_request")],
+            base+"/actions/workflows/460348097":{"state":"disabled_manually"},
+            base+"/git/ref/heads/main":{"object":{"sha":self.release}},
+            base+"/git/ref/heads/bot-state":{"object":{"sha":live.STATE_GENESIS}},
+            base+"/git/ref/heads/bot-witness":{"object":{"sha":live.WITNESS_GENESIS}},
+        }
+        for status in ("in_progress","queued","waiting","pending","requested"):
+            self.responses[base+f"/actions/workflows/460348097/runs?status={status}&per_page=1"]={"total_count":0}
+        def fetch(path, token=None):
+            value = self.responses[path]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        def start(target, **kw):
+            p = patch(target, **kw); result = p.start(); self.addCleanup(p.stop); return result
+        for target in ("socket.socket","socket.create_connection","http.client.HTTPSConnection"):
+            start(target,side_effect=AssertionError("network forbidden"))
+        start("os.environ", new=self.env)
+        start("telegram_bot.live_text_trial.subprocess.run",return_value=SimpleNamespace(stdout=self.release+"\n"))
+        start("telegram_bot.live_text_trial._get",side_effect=fetch)
+        self.executor=start("telegram_bot.live_text_trial.GitHubGraphQLExecutor")
+        self.executor.return_value.execute.side_effect=self.dual
+        self.target=start("telegram_bot.live_text_trial.verify_target",side_effect=AssertionError("Telegram forbidden"))
+        self.publish=start("telegram_bot.live_text_trial.run_trial",side_effect=AssertionError("publication forbidden"))
+
+    def assert_hold(self, stage):
+        self.assertEqual(live.main(),1)
+        message=self.out.getvalue()
+        self.assertIn("HOLD: pilot not verified at "+stage,message)
+        self.assertNotIn(self.secret,message)
+        self.target.assert_not_called()
+        self.publish.assert_not_called()
+        self.assertEqual(self.dual.state.mutations,0)
+        self.assertEqual(self.dual.witness.mutations,0)
+
+    def test_inspect_pass_no_writes_or_telegram(self):
+        self.assertEqual(live.main(),0)
+        self.assertIn("PASS: protections",self.out.getvalue())
+        self.target.assert_not_called()
+        self.publish.assert_not_called()
+        self.assertEqual(self.dual.state.mutations+self.dual.witness.mutations,0)
+
+    def test_exact_timestamp_mismatch(self):
+        self.responses[self.base+f"/rulesets/{live.RULESET}"]["updated_at"]="2026-12-22T09:56:09Z"
+        self.assert_hold("STATE_RULESET_TIMESTAMP")
+        self.executor.assert_not_called()
+
+    def test_main_protection_missing(self):
+        self.responses[self.base+"/rules/branches/main"]=[]
+        self.assert_hold("MAIN_PROTECTION")
+
+    def test_legacy_not_quiet(self):
+        self.responses[self.base+"/actions/workflows/460348097/runs?status=pending&per_page=1"]={"total_count":1}
+        self.assert_hold("LEGACY_RUNS_PENDING")
+
+    def test_rest_error_status_and_no_response_body(self):
+        self.responses[self.base+f"/rulesets/{live.RULESET}"]=live.RestFailure("HTTP_403")
+        self.assert_hold("STATE_RULESET_GET / HTTP_403")
+
+    def test_witness_graphql_error_without_payload(self):
+        self.executor.return_value.execute.side_effect=lambda *a:{"errors":[{"message":self.secret}]}
+        self.assert_hold("GRAPHQL_WITNESS_ERROR_RESPONSE")
+
+    def test_state_graphql_invalid_shape(self):
+        def execute(query, variables):
+            return {"data":{}} if query==trial.READ else self.dual(query,variables)
+        self.executor.return_value.execute.side_effect=execute
+        self.assert_hold("GRAPHQL_STATE_VALIDATION")
+
+    def test_transport_exception_is_not_printed(self):
+        self.executor.return_value.execute.side_effect=RuntimeError(self.secret)
+        self.assert_hold("GRAPHQL_WITNESS_REQUEST")
+
+    def test_invalid_release_is_not_printed(self):
+        self.env["TRIAL_RELEASE_SHA"]=self.secret
+        self.assert_hold("RELEASE_SHA")
+
+    def test_publish_requires_confirmation(self):
+        self.env["TRIAL_MODE"]="publish"
+        self.assert_hold("OWNER_CONFIRMATION")
+
+    def test_unrecognized_diagnostic_code_is_not_printed(self):
+        self.responses[self.base+f"/rulesets/{live.RULESET}"]=live.RestFailure(self.secret)
+        self.assert_hold("STATE_RULESET_GET / REST_UNKNOWN")
+
+class RestDiagnosticTests(unittest.TestCase):
+    def test_rest_read_failure_codes_are_bounded(self):
+        from unittest.mock import Mock
+        path="/repos/"+live.REPO+f"/rulesets/{live.RULESET}"
+        for status, encoding, body, expected in (
+            (403,None,b"NEVER_LOG_PRIVATE_FIXTURE_TOKEN","HTTP_403"),
+            (200,"gzip",b"fixture","REST_ENCODING"),
+            (200,None,b"","REST_SIZE"),
+            (200,None,b"not JSON","REST_JSON"),
+            (200,None,b'{"id":42}',None),
+        ):
+            with self.subTest(expected=expected), patch("socket.socket",side_effect=AssertionError("network forbidden")), patch("http.client.HTTPSConnection") as factory:
+                conn=factory.return_value
+                response=Mock(status=status)
+                response.getheader.return_value=encoding
+                response.read.return_value=body
+                conn.getresponse.return_value=response
+                if expected is None:
+                    self.assertEqual(live._get(path),{"id":42})
+                else:
+                    with self.assertRaises(live.RestFailure) as error:
+                        live._get(path)
+                    self.assertEqual(error.exception.code,expected)
+                    if status!=200:
+                        response.read.assert_not_called()
+                conn.close.assert_called_once()
+
+    def test_transport_failure_is_redacted(self):
+        path="/repos/"+live.REPO+f"/rulesets/{live.RULESET}"
+        with patch("socket.socket",side_effect=AssertionError("network forbidden")), patch("http.client.HTTPSConnection",side_effect=RuntimeError("NEVER_LOG_PRIVATE_FIXTURE_TOKEN")):
+            with self.assertRaises(live.RestFailure) as error:
+                live._get(path)
+            self.assertEqual(error.exception.code,"REST_TRANSPORT")

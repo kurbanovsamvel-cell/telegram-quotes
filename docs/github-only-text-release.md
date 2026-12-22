@@ -15,3 +15,9 @@ State genesis 2f0585c8d5cd14c82a28c60a4b22edbc7779b4c3; witness genesis f23e8fa6
 ## Проверки
 
 `PYTHONPATH=src python -m unittest discover -s tests -p test_github_live_trial.py -v`: protected witness and state CAS, retry refusal, uncertain outcome, fixed content, gate, rule pin. Сеть и Telegram offline в тестах. `PYTHONPATH=src python -m unittest discover -s tests`: полная регрессия.
+
+## TASK-018 — диагностика первого inspect (22.12.2026)
+
+Первый ручной inspect (run 51034924899) завершился HOLD/exit 1; publish skipped. По независимому GET main остался на c46480edfc8bc07843e00274e8099c4305045f55, оба контрольных ref на genesis, revision=0, witness ready; правил защиты не меняли. Причина конкретного failed gate не установлена: предыдущая версия логировала одинаковый HOLD. Новый код выводит только фиксированный этап и, для REST, HTTP-код или фиксированный класс сбоя формата/транспорта. Не выводит exception, payload, headers, токены, параметры или идентификатор чата. Никакие проверки не отключены; точный timestamp, ref SHA, подтверждение владельца и запрет rerun остаются.
+
+После отдельно утверждённого merge владелец запускает **новый** inspect (не Re-run jobs), указывает новый фактический SHA main, с пустым confirmation и legacy_verified=false. Если снова HOLD, сохранить этот код и исследовать конкретный gate; не запускать publish. Если PASS, соблюсти все исходные условия владельческого подтверждения. Не считать исправленной причину первого падения до нового фактического результата.

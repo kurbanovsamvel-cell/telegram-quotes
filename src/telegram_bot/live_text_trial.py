@@ -7,6 +7,7 @@ import hashlib
 import http.client
 import json
 import os
+import re
 from pathlib import Path
 import ssl
 import subprocess
@@ -35,22 +36,37 @@ class TrialError(RuntimeError):
     pass
 
 
+class RestFailure(TrialError):
+    """Fixed diagnostic only; response bodies and credentials never logged."""
+    def __init__(self, code):
+        allowed = {"HTTP_INVALID", "REST_ENCODING", "REST_SIZE", "REST_JSON", "REST_TRANSPORT"}
+        self.code = code if type(code) is str and (code in allowed or re.fullmatch(r"HTTP_[1-5][0-9]{2}", code)) else "REST_UNKNOWN"
+
+
+def _noop(_stage):
+    pass
+
+
 def check(ok):
     if not ok:
         raise TrialError("trial gate failed; HOLD")
 
 
-def guard(env, checkout_sha):
+def guard(env, checkout_sha, *, mark=_noop):
+    mark("RUNTIME_IDENTITY")
     check(env.get("GITHUB_ACTIONS") == "true" and env.get("GITHUB_REPOSITORY") == REPO
           and env.get("GITHUB_REF") == "refs/heads/main" and env.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
           and env.get("GITHUB_RUN_ATTEMPT") == "1"
           and env.get("GITHUB_WORKFLOW_REF") == REPO + "/.github/workflows/post-trial.yml@refs/heads/main")
+    mark("RELEASE_SHA")
     release = env.get("TRIAL_RELEASE_SHA")
     trial.sha(release)
     check(release == checkout_sha == env.get("GITHUB_SHA"))
+    mark("TRIAL_MODE")
     mode = env.get("TRIAL_MODE")
     check(mode in ("inspect", "publish"))
     if mode == "publish":
+        mark("OWNER_CONFIRMATION")
         check(env.get("TRIAL_CONFIRM") == CONFIRM and env.get("TRIAL_LEGACY_VERIFIED") == "true")
     return mode
 
@@ -87,40 +103,66 @@ def _get(path, token=None):
             headers["Authorization"] = "Bearer " + token
         conn.request("GET", path, headers=headers)
         r = conn.getresponse()
-        check(r.status == 200 and r.getheader("Content-Encoding") in (None, "identity"))
+        if r.status != 200:
+            status = r.status
+            code = "HTTP_" + str(status) if type(status) is int and 100 <= status <= 599 else "HTTP_INVALID"
+            raise RestFailure(code)
+        if r.getheader("Content-Encoding") not in (None, "identity"):
+            raise RestFailure("REST_ENCODING")
         raw = r.read(256*1024+1)
-        check(0 < len(raw) <= 256*1024)
-        return content.parse_json(raw)
+        if not 0 < len(raw) <= 256*1024:
+            raise RestFailure("REST_SIZE")
+        try:
+            return content.parse_json(raw)
+        except Exception:
+            raise RestFailure("REST_JSON") from None
+    except RestFailure:
+        raise
     except Exception:
-        raise TrialError("GitHub preflight not verified; HOLD") from None
+        raise RestFailure("REST_TRANSPORT") from None
     finally:
         if conn:
-            conn.close()
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
-def validate_protection(rule):
+def validate_protection(rule, *, mark=_noop):
+    mark("STATE_RULESET_IDENTITY")
     check(rule.get("id") == RULESET and rule.get("source") == REPO
-          and rule.get("enforcement") == "active" and rule.get("target") == "branch"
-          and rule.get("bypass_actors", []) == []
-          and datetime.fromisoformat(rule["updated_at"].replace("Z", "+00:00")) == RULESET_UPDATED)
+          and rule.get("enforcement") == "active" and rule.get("target") == "branch")
+    mark("STATE_RULESET_BYPASS")
+    check(rule.get("bypass_actors", []) == [])
+    mark("STATE_RULESET_TIMESTAMP")
+    check(datetime.fromisoformat(rule["updated_at"].replace("Z", "+00:00")) == RULESET_UPDATED)
+    mark("STATE_RULESET_TARGETS")
     names = rule.get("conditions", {}).get("ref_name", {})
     check(names.get("exclude") == [] and set(names.get("include", [])) ==
           {"refs/heads/bot-state", "refs/heads/bot-witness"})
+    mark("STATE_RULESET_RULES")
     check({r.get("type") for r in rule.get("rules", [])} ==
           {"deletion", "non_fast_forward", "required_linear_history"})
 
 
-def preflight(release, *, get):
+def preflight(release, *, get, mark=_noop):
     base = f"/repos/{REPO}"
-    validate_protection(get(base + f"/rulesets/{RULESET}"))
+    mark("STATE_RULESET_GET")
+    validate_protection(get(base + f"/rulesets/{RULESET}"), mark=mark)
+    mark("MAIN_PROTECTION")
     main_rules = get(base + "/rules/branches/main")
     check(type(main_rules) is list and {"pull_request", "non_fast_forward", "deletion"} <=
           {r.get("type") for r in main_rules})
+    mark("LEGACY_DISABLED")
     check(get(base + "/actions/workflows/460348097").get("state") == "disabled_manually")
     for status in ("in_progress", "queued", "waiting", "pending", "requested"):
+        mark("LEGACY_RUNS_" + status.upper())
         check(get(base + f"/actions/workflows/460348097/runs?status={status}&per_page=1").get("total_count") == 0)
+    mark("MAIN_REF")
     check(get(base + "/git/ref/heads/main")["object"]["sha"] == release)
+    mark("STATE_GENESIS_REF")
     check(get(base + "/git/ref/heads/bot-state")["object"]["sha"] == STATE_GENESIS)
+    mark("WITNESS_GENESIS_REF")
     check(get(base + "/git/ref/heads/bot-witness")["object"]["sha"] == WITNESS_GENESIS)
 
 
@@ -171,35 +213,61 @@ def run_trial(store, client, root, *, now):
 
 
 def main():
+    stage = "CHECKOUT"
+    def mark(value):
+        nonlocal stage
+        stage = value
+
     try:
         root = Path(__file__).resolve().parents[2]
         checkout = subprocess.run(["git","rev-parse","HEAD"], cwd=root, check=True,
                                   capture_output=True, text=True, timeout=5).stdout.strip()
-        mode = guard(os.environ, checkout)
+        mode = guard(os.environ, checkout, mark=mark)
         token = os.environ.get("GH_TOKEN", "")
-        preflight(checkout, get=lambda p: _get(p, None if "/rulesets/" in p else token))
+        preflight(checkout, get=lambda p: _get(p, None if "/rulesets/" in p else token), mark=mark)
+        mark("CATALOG")
         catalog(root)
-        exec_graphql = GitHubGraphQLExecutor(token=token, factory=http.client.HTTPSConnection,
-                                             live_release=True).execute
+        mark("GRAPHQL_SETUP")
+        executor = GitHubGraphQLExecutor(token=token, factory=http.client.HTTPSConnection,
+                                         live_release=True).execute
+
+        def exec_graphql(query, variables):
+            # Labels derive solely from fixed query constants, never response data.
+            label = {witness.READ:"WITNESS", trial.READ:"STATE",
+                     witness.CAS:"WITNESS_WRITE", trial.CAS:"STATE_WRITE"}.get(query, "UNKNOWN")
+            mark("GRAPHQL_" + label + "_REQUEST")
+            result = executor(query, variables)
+            if type(result) is dict and "errors" in result:
+                mark("GRAPHQL_" + label + "_ERROR_RESPONSE")
+            else:
+                mark("GRAPHQL_" + label + "_VALIDATION")
+            return result
+
         watch = witness.GitHubTrialWitness(exec_graphql)
         store = trial.GitHubShardedTrialStore(execute=exec_graphql, witness_store=watch, live_release=True)
         snap = store.read()
+        mark("JOURNAL_GENESIS")
         check(snap.sha == STATE_GENESIS and snap.state["revision"] == 0)
         if mode == "inspect":
             print("PASS: protections, code pin, journal and witness verified; no Telegram call or mutation.")
             return 0
         bot_token, target = os.environ.get("BOT_TOKEN", ""), os.environ.get("CHANNEL_ID", "")
+        mark("TELEGRAM_TARGET")
         verify_target(bot_token, target)
         client = TelegramClient(token=bot_token, target=target,
                                 transport=TelegramHttpsTransport(factory=http.client.HTTPSConnection, live_release=True))
+        mark("PILOT_EXECUTION")
         result = run_trial(store, client, root, now=lambda:datetime.now(timezone.utc))
         if result.status == "confirmed":
             print("CONFIRMED: one text, recorded message_id =", result.message_id)
             return 0
         print("HOLD: terminal non-confirmed outcome; no retry.")
         return 2
-    except Exception:
-        print("HOLD: pilot not verified; inspect durable journal and witness; do not retry.")
+    except Exception as error:
+        # Never log exception strings, tracebacks, paths, input values or response bodies.
+        # REST status/format labels are constructed only by _get above.
+        suffix = " / " + error.code if type(error) is RestFailure else ""
+        print("HOLD: pilot not verified at " + stage + suffix + "; inspect durable journal and witness; do not retry.")
         return 1
 
 
