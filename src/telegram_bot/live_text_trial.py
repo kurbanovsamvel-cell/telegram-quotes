@@ -224,7 +224,12 @@ def main():
                                   capture_output=True, text=True, timeout=5).stdout.strip()
         mode = guard(os.environ, checkout, mark=mark)
         token = os.environ.get("GH_TOKEN", "")
-        preflight(checkout, get=lambda p: _get(p, None if "/rulesets/" in p else token), mark=mark)
+        mark("GITHUB_CREDENTIAL")
+        check(type(token) is str and bool(token))
+        # GitHub-hosted runners can exhaust the shared anonymous REST limit.
+        # Metadata:read on the existing installation token suffices for rulesets;
+        # use authenticated GET consistently. No unauthenticated fallback.
+        preflight(checkout, get=lambda p: _get(p, token), mark=mark)
         mark("CATALOG")
         catalog(root)
         mark("GRAPHQL_SETUP")
