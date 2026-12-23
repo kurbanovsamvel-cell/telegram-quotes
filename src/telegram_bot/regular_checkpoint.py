@@ -15,7 +15,7 @@ from .state_store import StateStoreError, Snapshot, StateConflict
 CHECKPOINT = "regular/checkpoint.json"
 MAX_CHECKPOINT = 512 * 1024
 MAX_INDEX = 256 * 1024  # per bucket; ~1.8 million UUIDs across buckets at maximum
-MAX_LOCAL_EVENTS = 4 + 1 + 2 * 60
+MAX_LOCAL_EVENTS = 4 + 1 + 4 * 60  # reserve, unknown, owner-reconcile, expire per slot
 MAX_GLOBAL_REVISION = 100_000_000
 FIELDS = {"format","revision","previous","pilot","day","commit","csv_sha256",
           "events","index","last_confirmed","last_message_id","previous_archive"}
@@ -166,7 +166,7 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
                                     content_commit=bundle.commit,profile=profile,seed=seed,at=at,run_id=run_id)
     event=planned["journal"][-1]
     require(bool(event["assignments"]))
-    require(record["revision"]+1+2*len(event["assignments"])<=MAX_GLOBAL_REVISION)
+    require(record["revision"]+1+4*len(event["assignments"])<=MAX_GLOBAL_REVISION)
     old_raw=encode(record)
     extra={archive_path(record["day"]):old_raw}
     require(read_blob(archive_path(record["day"])) is None)
@@ -196,11 +196,19 @@ def check_bundle(record,bundle,root):
             require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==rules.BALANCED_PER_CATEGORY)
     return catalog
 
-def append(record,candidate):
+def append(record,candidate,*,owner_reconciliation=False):
     current=projection(record)
     state.validate_transition(current,candidate)
     event=candidate["journal"][-1]
-    require(event["action"] in {"reserve_scheduled","confirm","reject","unknown","expire"})
+    require(event["action"] in {"reserve_scheduled","confirm","reject","unknown","expire","reconcile_rejected"})
+    if event["action"]=="reconcile_rejected":
+        require(owner_reconciliation is True and event["owner_approved"] is True and event["retry_after"] is None)
+        prior=record["events"][-1]
+        require(prior["action"]=="unknown" and event["slot_id"]==prior["slot_id"]
+                and event["attempt_id"]==prior["attempt_id"])
+    if record["events"] and record["events"][-1]["action"]=="reconcile_rejected":
+        require(owner_reconciliation is True and event["action"]=="expire"
+                and event["slot_id"]==record["events"][-1]["slot_id"])
     require(len(candidate["journal"])<=MAX_LOCAL_EVENTS)
     require(not any(s["status"]=="rejected" for s in current["plan_slots"]) or event["action"]=="expire")
     require(all(len(s["attempts"])<=1 for s in candidate["plan_slots"]))
@@ -209,9 +217,25 @@ def append(record,candidate):
         require(not any(e["action"]=="reject" for e in record["events"]))
         require(rules.local_day(state._at(event["at"]))==record["day"])
         require(state._at(event["at"])-state._at(record["last_confirmed"])>=timedelta(seconds=rt.profile()["min_interval_seconds"]))
-        require(len(candidate["journal"])<MAX_LOCAL_EVENTS and record["revision"]+2<=MAX_GLOBAL_REVISION)
+        require(len(candidate["journal"])+3<=MAX_LOCAL_EVENTS and record["revision"]+4<=MAX_GLOBAL_REVISION)
     if event["action"]=="confirm":
         require(event["message_id"]>record["last_message_id"])
         new.update(last_confirmed=event["confirmed_at"],last_message_id=event["message_id"])
     new["events"].append(event)
     return _change(record,new,{})
+
+def reconcile_unknown_not_sent(record,*,slot_id,attempt_id,owner_approved,at,run_id):
+    """Pure operator-only reconciliation of one exact unknown; never sends."""
+    require(owner_approved is True and bool(record["events"]))
+    prior=record["events"][-1]
+    require(prior["action"]=="unknown" and prior["slot_id"]==slot_id and prior["attempt_id"]==attempt_id)
+    candidate=state.reconcile_rejected(projection(record),slot_id=slot_id,attempt_id=attempt_id,
+                                      retry_after=None,owner_approved=True,at=at,run_id=run_id)
+    return append(record,candidate,owner_reconciliation=True)
+
+def expire_reconciled(record,*,slot_id,attempt_id,owner_approved,at,run_id):
+    """Pure second operator step, only after durable matching reconciliation."""
+    require(owner_approved is True and bool(record["events"]))
+    prior=record["events"][-1]
+    require(prior["action"]=="reconcile_rejected" and prior["slot_id"]==slot_id and prior["attempt_id"]==attempt_id)
+    return append(record,state.expire_slot(projection(record),slot_id=slot_id,at=at,run_id=run_id),owner_reconciliation=True)

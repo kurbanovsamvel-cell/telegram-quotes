@@ -147,6 +147,51 @@ class CheckpointTests(TestCase):
         self.now=DAY0+timedelta(days=1);self.bundle=self.publish_content(self.now)
         with self.assertRaises(Exception):self.rotate()
         self.assertEqual(self.transport.sends,1)
+    def test_owner_reconcile_unknown_and_expire_preserves_history(self):
+        plan=self.first();self.transport.timeout=True
+        self.assertEqual(self.tick().status,"unknown")
+        v=self.store._read();old=v.record;event=old["events"][-1]
+        args=dict(slot_id=event["slot_id"],attempt_id=event["attempt_id"],at=event["at"],run_id=uid())
+        for wrong in (dict(owner_approved=False),dict(owner_approved=True,attempt_id=uid()),dict(owner_approved=True,slot_id=uid())):
+            with self.assertRaises(Exception):
+                self.store.reconcile_unknown_not_sent(v.state_head,**{**args,**wrong})
+        candidate=state.reconcile_rejected(cp.projection(old),retry_after=None,owner_approved=True,**args)
+        with self.assertRaises(Exception):self.store.compare_and_swap(v.state_head,candidate)
+        self.store.reconcile_unknown_not_sent(v.state_head,owner_approved=True,**args)
+        mid=self.store._read()
+        self.assertEqual(mid.record["events"][:-1],old["events"])
+        self.assertEqual(mid.record["events"][-1]["action"],"reconcile_rejected")
+        self.assertEqual(self.transport.sends,1)
+        with self.assertRaises(Exception):
+            self.store.compare_and_swap(mid.state_head,state.expire_slot(cp.projection(mid.record),slot_id=args["slot_id"],at=args["at"],run_id=uid()))
+        with self.assertRaises(Exception):self.store.expire_reconciled(v.state_head,owner_approved=True,**args)
+        self.store.expire_reconciled(mid.state_head,owner_approved=True,**args)
+        done=self.store._read()
+        self.assertEqual(done.record["events"][:-2],old["events"])
+        self.assertEqual(done.record["last_message_id"],old["last_message_id"])
+        self.assertEqual(done.record["last_confirmed"],old["last_confirmed"])
+        self.assertEqual(done.record["events"][0],old["events"][0])
+        self.assertEqual(self.tick().status,"idle")
+        self.transport.timeout=False
+        self.now=rules.parse_at(plan["journal"][-1]["assignments"][1]["planned_at"])
+        self.assertEqual(self.tick().status,"confirmed")
+        self.assertEqual(self.transport.sends,2)
+        self.now=DAY0+timedelta(days=1);self.bundle=self.publish_content(self.now)
+        archived=self.store._read().record
+        self.rotate()
+        got=self.store._read()
+        self.assertEqual(cp.decode(self.files.blob(got.state_head,cp.archive_path(rules.local_day(DAY0)))),archived)
+
+    def test_interrupted_owner_reconciliation_no_repeat(self):
+        self.first();self.transport.timeout=True;self.assertEqual(self.tick().status,"unknown")
+        v=self.store._read();event=v.record["events"][-1]
+        args=dict(slot_id=event["slot_id"],attempt_id=event["attempt_id"],at=event["at"],run_id=uid(),owner_approved=True)
+        self.fake.fail=gh.STATE
+        with self.assertRaises(Exception):self.store.reconcile_unknown_not_sent(v.state_head,**args)
+        with self.assertRaises(Exception):self.store.read()
+        with self.assertRaises(Exception):self.store.recover_confirmation()
+        self.assertEqual(self.transport.sends,1)
+
     def test_full_hash_and_wrong_day(self):
         self.first()
         stale=rt.ApprovedTextBundle(self.bundle.day,self.bundle.commit,"1"*64,self.bundle.raw)

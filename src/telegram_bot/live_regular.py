@@ -204,7 +204,7 @@ def main():
         stage="TARGET_VERIFIED";bot=os.environ.get("BOT_TOKEN","");target=os.environ.get("CHANNEL_ID","")
         pilot.verify_target(bot,target)
         client=TelegramClient(token=bot,target=target,transport=ApprovedTransport(
-            TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True)))
+            TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True,regular_photo_timeout=True)))
         stage="TICK";run_id=str(uuid4());result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id)
         if result.status=="confirmed":
             print("CONFIRMED: regular publication, message_id =",result.outcome.message_id);return 0

@@ -122,6 +122,17 @@ class WireTests(unittest.TestCase):
             self.assertEqual(adapter.send(request).status, 200)
             self.assertEqual(len(factory.requests), 1)
 
+    def test_regular_photo_deadline_only_and_no_retry(self):
+        for method,expected in (("sendPhoto",60),("sendMessage",20),("sendVideo",20),("sendAnimation",20)):
+            factory=Factory(fail=TimeoutError())
+            adapter=wire.TelegramHttpsTransport(factory=factory,offline_simulation=True,regular_photo_timeout=True)
+            req=self.request(URL.replace("sendMessage",method),
+                             "application/json" if method=="sendMessage" else "multipart/form-data; boundary=tg-"+"0"*48+"-0")
+            with self.assertRaises(TimeoutError):adapter.send(req)
+            self.assertEqual(len(factory.requests),1)
+            self.assertGreater(factory.calls[0][1]["timeout"],expected-1)
+            self.assertLessEqual(factory.calls[0][1]["timeout"],expected)
+
     def test_error_status_retained_for_classifier(self):
         for status in (400, 401, 403, 429, 500):
             factory = Factory(Response(status, b'{"ok":false}'))

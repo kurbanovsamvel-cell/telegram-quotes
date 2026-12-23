@@ -42,9 +42,9 @@ class _Wire:
     def __repr__(self):
         return "HTTPSWire(<redacted>)"
 
-    def _post(self, host, path, headers, body, max_response):
+    def _post(self, host, path, headers, body, max_response, *, timeout=_TIMEOUT):
         conn = None
-        deadline = time.monotonic() + _TIMEOUT
+        deadline = time.monotonic() + timeout
 
         def remaining():
             left = deadline - time.monotonic()
@@ -121,7 +121,11 @@ class _Wire:
 
 class TelegramHttpsTransport:
     """Transport for existing TelegramClient; supports legacy animation too."""
-    def __init__(self, *, factory: Callable, offline_simulation: bool = False, live_release: bool = False):
+    def __init__(self, *, factory: Callable, offline_simulation: bool = False, live_release: bool = False,
+                 regular_photo_timeout=False):
+        if type(regular_photo_timeout) is not bool:
+            raise WireError("invalid photo deadline policy")
+        self._regular_photo_timeout=regular_photo_timeout
         self._wire = _Wire(factory=factory, offline_simulation=offline_simulation, live_release=live_release)
 
     def __repr__(self):
@@ -144,7 +148,8 @@ class TelegramHttpsTransport:
             raise WireError("invalid media request")
         status, body = self._wire._post("api.telegram.org", path,
                                        {"Content-Type": request.content_type, "Accept": "application/json"},
-                                       request.body, 1_000_000)
+                                       request.body, 1_000_000,
+                                       **({"timeout":60.0} if method=="sendPhoto" and self._regular_photo_timeout else {}))
         return telegram_client.HttpResponse(status, body)
 
 

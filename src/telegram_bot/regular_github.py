@@ -270,6 +270,18 @@ class RegularStore:
         require(got.anchor==ready and cp.encode(got.record)==expected)
         return True
 
+    def reconcile_unknown_not_sent(self,expected_sha,*,slot_id,attempt_id,owner_approved,at,run_id):
+        v=self._read()
+        require(v.state_head==expected_sha)
+        return self._save(v,cp.reconcile_unknown_not_sent(v.record,slot_id=slot_id,attempt_id=attempt_id,
+                                                         owner_approved=owner_approved,at=at,run_id=run_id))
+
+    def expire_reconciled(self,expected_sha,*,slot_id,attempt_id,owner_approved,at,run_id):
+        v=self._read()
+        require(v.state_head==expected_sha)
+        return self._save(v,cp.expire_reconciled(v.record,slot_id=slot_id,attempt_id=attempt_id,
+                                                owner_approved=owner_approved,at=at,run_id=run_id))
+
     def rotate(self,bundle,root,*,at,run_id,footer_enabled=True):
         v=self._read()
         require(self.files.head(CONTENT)==bundle.commit)
