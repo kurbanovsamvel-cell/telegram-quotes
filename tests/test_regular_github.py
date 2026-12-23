@@ -156,11 +156,11 @@ class CheckpointTests(TestCase):
         old=self.bundle
         self.publish_content(self.now)
         self.assertEqual(self.store.pinned_bundle(ROOT),old)
-    def test_delayed_tick_expires_at_most_three(self):
+    def test_delayed_tick_expires_at_most_three_and_sends_current(self):
         plan=self.rotate().state
         assignments=plan["journal"][-1]["assignments"]
         self.now=rules.parse_at(assignments[6]["planned_at"])
-        self.assertEqual(self.tick().status,"idle")
+        self.assertEqual(self.tick().status,"confirmed")
         v=self.store._read()
         self.assertEqual(sum(s["status"]=="expired" for s in cp.projection(v.record)["plan_slots"]),3)
-        self.assertEqual(self.transport.sends,0)
+        self.assertEqual(self.transport.sends,1)

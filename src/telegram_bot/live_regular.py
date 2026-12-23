@@ -26,6 +26,9 @@ TRIAL=463725996
 WORKFLOW=".github/workflows/post-regular.yml"
 CONFIRM="COMMISSION REGULAR"
 MANUAL_CONFIRM="RUN REGULAR TICK"
+SESSION_CONFIRM="START REGULAR SESSION"
+CONTINUE_CONFIRM="CONTINUE REGULAR SESSION"
+BOT_ACTOR="github-actions[bot]"
 OWNER="kurbanovsamvel-cell"
 REPO_PATH="/repos/"+REPO
 STATUSES=("in_progress","queued","waiting","pending","requested")
@@ -48,10 +51,15 @@ def guard(env,checkout):
         if event=="workflow_dispatch":
             # Manual recovery is a normal tick, never a forced send or replay.
             # Only the owner may invoke it, and all exact pins must match.
-            require(env.get("GITHUB_ACTOR")==OWNER and env.get("GITHUB_TRIGGERING_ACTOR")==OWNER
-                    and env.get("REG_CONFIRM")==MANUAL_CONFIRM
+            kind=env.get("REG_SESSION_KIND", "tick")
+            actor,phrase={"tick":(OWNER,MANUAL_CONFIRM),"session":(OWNER,SESSION_CONFIRM),
+                          "continue":(BOT_ACTOR,CONTINUE_CONFIRM)}.get(kind,(None,None))
+            require(actor is not None and env.get("GITHUB_ACTOR")==actor and env.get("GITHUB_TRIGGERING_ACTOR")==actor
+                    and env.get("REG_CONFIRM")==phrase
                     and (env.get("REG_RELEASE_SHA"),env.get("REG_START_DAY"),env.get("REG_RULESET_UPDATED"))
                         ==(commit,start,updated))
+            if kind=="continue":
+                require(env.get("REG_SESSION_HOUR")==datetime.now(timezone.utc).strftime("%Y-%m-%dT%H"))
     else:
         require(env.get("GITHUB_EVENT_NAME")=="workflow_dispatch")
         commit,start,updated=env.get("REG_RELEASE_SHA"),env.get("REG_START_DAY"),env.get("REG_RULESET_UPDATED")
@@ -168,7 +176,7 @@ def main():
         stage="READY_JOURNAL";v=store._read()
         day=rules.local_day(now())
         if date.fromisoformat(day)<start:
-            print("IDLE: approved start date not reached.");return 0
+            print("IDLE: approved start date not reached.");return 3 if os.environ.get("REG_SESSION_KIND") in {"schedule","session","continue"} else 0
         current=cp.projection(v.record)
         if any(s["status"] in {"reserved","unknown","rejected"} for s in current["plan_slots"]) or any(e["action"]=="reject" for e in v.record["events"]):
             print("HOLD: unresolved or rejected attempt; owner review required.");return 2
@@ -176,7 +184,7 @@ def main():
             # Do not publish on the same invocation as daily rotation.
             stage="DAILY_APPROVAL";bundle=release.daily_ready(files,day,root)
             if bundle is None:
-                print("IDLE: no individually approved pack for this Moscow date.");return 0
+                print("IDLE: no individually approved pack for this Moscow date.");return 3 if os.environ.get("REG_SESSION_KIND") in {"schedule","session","continue"} else 0
             stage="DAILY_QUOTA";rate_guard(executor)
             stage="DAILY_PLAN";store.rotate(bundle,root,at=now(),run_id=str(uuid4()))
             print("PASS: individually approved daily plan committed; no Telegram call.");return 0

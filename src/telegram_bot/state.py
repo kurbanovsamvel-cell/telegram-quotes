@@ -257,7 +257,7 @@ def _apply_schedule_day(state, event, at, cycle_id):
             _fail("invalid, duplicate or overlapping planned slot")
         hour = rules.local_hour(due)
         hours[hour] = hours.get(hour, 0) + 1
-        if hours[hour] + rules.confirmed_counts(state, due)["hour"] > profile["max_per_hour"]:
+        if hours[hour] + rules.confirmed_counts(state, due)["hour"] > rules.hourly_bounds(profile, hour[1])[1]:
             _fail("hourly plan exceeds quota")
         if (kinds["card"] > profile["max_branded_cards_per_day"]
                 and kind == "card" or kinds["video"] > profile["max_branded_videos_per_day"]
