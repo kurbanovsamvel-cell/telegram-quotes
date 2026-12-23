@@ -5,11 +5,12 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 import zipfile
 from PIL import Image
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"src"))
-from telegram_bot import regular_text as rt, regular_media as media, regular_github as gh, video_policy
+from telegram_bot import regular_text as rt, regular_media as media, regular_github as gh, video_policy, schedule_rules as rules
 from telegram_bot import sharded_git_journal as j
 
 def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved):
@@ -64,11 +65,62 @@ def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_app
         print("PASS: 100 texts, 15 verified PNG, 5 verified MP4; no network.")
         print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
 
+def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved):
+    """Format-3 public pack. Private videos are never read, copied or listed."""
+    check=rt.check
+    check(owner_approved is True, "explicit owner approval required")
+    check(hashlib.sha256(archive.read_bytes()).hexdigest()==archive_sha)
+    raw=csv_path.read_bytes()
+    check(rt.digest(raw)==expected_sha and not out.exists())
+    with zipfile.ZipFile(archive) as z, TemporaryDirectory(prefix="telegram-cards-",dir=out.parent) as temp:
+        names=z.namelist()
+        check(len(names)==len(set(names)))
+        source_posts=json.loads(z.read("content/posts.json"))["posts"]
+        variants=json.loads(z.read("variants.json"))
+        mapping={p["id"]:(p["text"],p["author"]) for p in source_posts}
+        check(len(source_posts)==len(mapping)==rt.POST_COUNT and len(set(mapping.values()))==rt.POST_COUNT)
+        check(type(variants) is list and all(v["variant_type"] in ("card","video") for v in variants))
+        cards=[dict(v) for v in variants if v["variant_type"]=="card"]
+        check(len(cards)==rules.BALANCED_CARD_COUNT and len(variants)-len(cards)<=5)
+        stage=Path(temp)/"public"
+        stage.mkdir();(stage/"images").mkdir()
+        base=rt.ApprovedTextBundle(day,"a"*40,expected_sha,raw)
+        catalog=base.catalog(stage)
+        check(set(mapping.values())=={(p["text"],p["author"]) for p in catalog["posts"]},
+              "archive texts/authors differ from approved daily CSV")
+        for item in cards:
+            path=media.media_path(item)
+            check(item["media"]==path)
+            check(0<z.getinfo(path).file_size<=media.MAX_MEDIA)
+            data=z.read(path)
+            check(rt.digest(data)==item["media_sha256"])
+            target=stage/path
+            target.write_bytes(data)
+            with Image.open(target) as im:
+                check(im.format=="PNG" and im.size==(1080,1080))
+                im.verify()
+            item.update(post_id=rt.stable_id(mapping[item["post_id"]][0]),status="approved",
+                        rights_approved=True,editorial_approved=True,logo_approved=True,
+                        audio_approved=False)
+        encoded=j._encode(cards)
+        bundle=media.ApprovedCardBundle(day,"a"*40,expected_sha,raw,rt.digest(encoded),encoded)
+        bundle.materialize(stage,lambda *_:None)
+        (stage/"quotes.csv").write_bytes(raw)
+        (stage/"variants.json").write_bytes(encoded)
+        (stage/"approval.json").write_bytes(gh.make_approval(bundle,stage,owner_approved=True))
+        check(not out.exists())
+        stage.rename(out)
+    print("PASS: format 3, 100 texts (50/50), 30 verified PNG (15/15), zero public video; no network.")
+    print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
+
+
 if __name__=="__main__":
     p=argparse.ArgumentParser()
     p.add_argument("archive",type=Path);p.add_argument("csv",type=Path);p.add_argument("out",type=Path)
     p.add_argument("--day",required=True);p.add_argument("--csv-sha256",required=True)
     p.add_argument("--archive-sha256",required=True)
     p.add_argument("--owner-approved",action="store_true")
+    p.add_argument("--balanced-cards",action="store_true",help="Format 3 public package: 30 PNG and no videos")
     a=p.parse_args()
-    prepare(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved)
+    operation=prepare_balanced if a.balanced_cards else prepare
+    operation(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved)

@@ -182,7 +182,7 @@ def main():
             print("HOLD: unresolved or rejected attempt; owner review required.");return 2
         if day!=v.record["day"]:
             # Do not publish on the same invocation as daily rotation.
-            stage="DAILY_APPROVAL";bundle=release.daily_ready(files,day,root)
+            stage="DAILY_APPROVAL";bundle=release.daily_ready(files,day,root,balanced_required=True)
             if bundle is None:
                 print("IDLE: no individually approved pack for this Moscow date.");return 3 if os.environ.get("REG_SESSION_KIND") in {"schedule","session","continue"} else 0
             stage="DAILY_QUOTA";rate_guard(executor)

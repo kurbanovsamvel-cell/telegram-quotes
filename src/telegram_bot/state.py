@@ -272,6 +272,15 @@ def _apply_schedule_day(state, event, at, cycle_id):
             **_pin(assignment), "attempts": [], "assignment": copy.deepcopy(assignment),
             "date": event["date"], "profile": copy.deepcopy(profile)})
 
+    if rules.balanced_policy(profile):
+        # The immutable distribution is part of the v2 profile contract, not
+        # merely a planning hint. Historical profiles retain their old caps.
+        if (len(assignments) != rules.OWNER_DAILY_LIMIT
+                or kinds["card"] - counts["card"] != rules.BALANCED_CARD_COUNT
+                or kinds["video"] - counts["video"] != 0
+                or any(a["cta_planned"] for a in assignments)):
+            _fail("balanced plan requires 30 cards and 30 plain texts")
+
 
 def upgrade_schedule(state, *, owner_approved, at, run_id):
     """Explicit append-only upgrade; no automatic migration or reset."""

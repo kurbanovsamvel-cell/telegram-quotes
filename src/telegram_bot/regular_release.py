@@ -15,6 +15,7 @@ WITNESS_HEAD="03884fded89872e2ee7283a655129eb5be7128b6"
 PILOT_MESSAGE=123
 PILOT_CHAIN="055236cf08546d9c8fcba18dff638999593d6777a00e6c76a55cdb052b24d3c5"
 MIN_DATE=date(2026,12,23)
+BALANCED_START_DAY="2026-12-24"
 require=cp.require
 
 def inspect_pilot(files,execute):
@@ -52,7 +53,7 @@ def commission_verified(files,record,*,expected_state,expected_witness,owner_con
     require(verified.anchor==ready and cp.encode(verified.record)==raw)
     return verified
 
-def daily_ready(files,day,root):
+def daily_ready(files,day,root,*,balanced_required=False):
     """Only explicit approval of the current date on the protected content ref.
     Missing or previous-day manifest means a clean pause; malformed or future
     manifests are HOLD. Neither this function nor the runtime writes content.
@@ -66,6 +67,10 @@ def daily_ready(files,day,root):
     gh.validate_approval(a)
     require(a["day"]<=day)
     if a["day"]<day:
+        return None
+    if balanced_required and day>=BALANCED_START_DAY and a["format"]!=3:
+        # Legacy manifests remain read-compatible for immutable prior plans,
+        # but are not an approval of the user’s new 30/30 daily policy.
         return None
     b=gh._bundle_at(files,oid,day,root)
     require(files.head(gh.CONTENT)==oid)

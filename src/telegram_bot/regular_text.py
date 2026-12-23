@@ -134,6 +134,14 @@ def day_night_profile(*, media_enabled=False):
              max_lateness_seconds=600)
     return p
 
+def balanced_profile():
+    """New immutable plan: 30 captionless pictures and 30 standalone texts."""
+    p = day_night_profile()
+    p.update(hourly_policy=rules.BALANCED_HOURLY_POLICY,
+             max_branded_cards_per_day=rules.BALANCED_CARD_COUNT)
+    return p
+
+
 def pilot_prefix(current):
     """Require the genuine shape of a confirmed single pilot, without reset.
 
@@ -162,11 +170,13 @@ def _check_regular_history(current):
         check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
               "unsupported regular event")
         if action == "schedule_day":
-            check(e["date"] > start_day and e["profile"] in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True)))
+            check(e["date"] > start_day and e["profile"] in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile()))
             for a in e["assignments"]:
                 check(not a["cta_planned"])
                 if e["profile"] in (profile(), day_night_profile()):
                     check(a["variant_type"] == "plain" and a["media_sha256"] is None)
+                if e["profile"] == balanced_profile():
+                    check(a["variant_type"] in ("plain", "card"), "balanced policy forbids public video")
                 check(a["post_id"] not in assigned)
                 assigned.add(a["post_id"])
     for s in current["plan_slots"]:

@@ -5,7 +5,7 @@ import re
 import ssl
 import time
 from pathlib import Path
-from . import regular_text as rt, scheduler, sharded_git_journal as journal
+from . import regular_text as rt, scheduler, schedule_rules as rules, sharded_git_journal as journal
 
 VARIANTS = "variants.json"
 MAX_VARIANTS = 64 * 1024
@@ -23,15 +23,19 @@ class ApprovedMediaBundle(rt.ApprovedTextBundle):
     variants_raw: bytes
 
     def variants(self, root):
+        return self._validated_variants(root, max_count=20, caps=(("card", 15), ("video", 5)))
+
+    def _validated_variants(self, root, *, max_count, caps, catalog=None):
         require(type(self.variants_raw) is bytes and 0 < len(self.variants_raw) <= MAX_VARIANTS)
         require(rt.digest(self.variants_raw) == self.variants_sha256)
         values = journal._decode(self.variants_raw, MAX_VARIANTS)
-        catalog = self.catalog(root)
-        require(type(values) is list and 0 < len(values) <= 20)
+        if catalog is None:
+            catalog = self.catalog(root)
+        require(type(values) is list and 0 < len(values) <= max_count)
         approved = scheduler.validate_variants(values, catalog)
         require(sum(map(len, approved.values())) == len(values))
         require(len(approved) == len(values))  # one variant per base text
-        for kind, cap in (("card", 15), ("video", 5)):
+        for kind, cap in caps:
             require(sum(v["variant_type"] == kind for v in values) <= cap)
         for v in values:
             require(v["media"] == media_path(v))
@@ -62,6 +66,30 @@ class ApprovedMediaBundle(rt.ApprovedTextBundle):
                 with path.open("xb") as f: f.write(raw)
             rt.content.validate_media(v["media"], kind, root, "approved media")
         return values
+
+@dataclass(frozen=True)
+class ApprovedCardBundle(ApprovedMediaBundle):
+    """Format-3 owner-approved pack. Private videos are not part of this bundle."""
+
+    def catalog(self, root):
+        catalog = super().catalog(root)
+        require(sum(p["author"] is not None for p in catalog["posts"]) == rt.ATTRIBUTED_COUNT,
+                "balanced pack requires 50 attributed and 50 original quote candidates")
+        return catalog
+
+    def variants(self, root):
+        catalog = self.catalog(root)
+        values = self._validated_variants(root, max_count=rules.BALANCED_CARD_COUNT,
+                              caps=(("card",rules.BALANCED_CARD_COUNT),("video",0)),catalog=catalog)
+        require(len(values) == rules.BALANCED_CARD_COUNT,
+                "balanced pack requires exactly 30 approved picture variants")
+        require(len({v["media_sha256"] for v in values}) == rules.BALANCED_CARD_COUNT,
+                "balanced pack requires distinct picture bytes")
+        posts = {p["id"]:p for p in catalog["posts"]}
+        require(sum(bool(posts[v["post_id"]]["author"]) for v in values) == rules.BALANCED_PER_CATEGORY,
+                "balanced pack pictures require 15 attributed and 15 original")
+        return values
+
 
 def variant_list(bundle, root):
     return bundle.variants(root) if isinstance(bundle, ApprovedMediaBundle) else []
