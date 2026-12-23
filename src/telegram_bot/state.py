@@ -272,6 +272,26 @@ def _apply_schedule_day(state, event, at, cycle_id):
             **_pin(assignment), "attempts": [], "assignment": copy.deepcopy(assignment),
             "date": event["date"], "profile": copy.deepcopy(profile)})
 
+    if rules.balanced_policy(profile):
+        # The immutable distribution is part of the v2 profile contract, not
+        # merely a planning hint. Historical profiles retain their old caps.
+        if (len(assignments) != rules.OWNER_DAILY_LIMIT
+                or kinds["card"] - counts["card"] != rules.BALANCED_CARD_COUNT
+                or kinds["video"] - counts["video"] != 0):
+            _fail("balanced plan requires 30 cards and 30 plain texts")
+        flags=[a["cta_planned"] for a in assignments]
+        if rules.footer_policy(profile):
+            if flags!=rules.footer_flags(profile,event["seed"],len(assignments)):
+                _fail("invalid planned footer intervals")
+            previous=next((e for e in reversed(state["journal"]) if e["action"]=="schedule_day"),None)
+            # Compact checkpoints retain only the pilot + current day; their
+            # carry is derived and checked by regular_checkpoint at rollover.
+            if (previous is not None and rules.footer_policy(previous["profile"])
+                    and profile["footer_carry"]!=rules.footer_tail(previous)):
+                _fail("inconsistent footer carry")
+        elif any(flags):
+            _fail("legacy balanced plan cannot include footer")
+
 
 def upgrade_schedule(state, *, owner_approved, at, run_id):
     """Explicit append-only upgrade; no automatic migration or reset."""

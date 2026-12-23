@@ -120,12 +120,13 @@ def _materialize(post, variant, *, legacy_caption=False):
 
 
 def _assignment(post, variant, root, *, content_commit, cta, slot_id, due,
-                legacy_caption=False):
+                legacy_caption=False, footer_mode=False):
     effective, kind, variant_id, variant_digest = _materialize(post, variant,
                                                              legacy_caption=legacy_caption)
-    if variant is not None and not legacy_caption:
+    if variant is not None and not legacy_caption and not footer_mode:
         cta = False
-    prepared = prepare_publication(effective, root, post_id=post["id"], cta_planned=cta)
+    prepared = prepare_publication(effective, root, post_id=post["id"], cta_planned=cta,
+                                   footer_mode=footer_mode)
     if variant is not None and prepared.media_sha256 != variant["media_sha256"]:
         raise ScheduleError("media bytes do not match approved variant hash")
     return {
@@ -145,6 +146,8 @@ def _day_slots(current, profile, at, rng):
         return []
     counts = rules.confirmed_counts(current, at)
     remaining = max(0, profile["daily_limit"] - counts["total"])
+    if rules.balanced_policy(profile):
+        return _balanced_hour_slots(current, profile, at, rng, remaining)
     if profile.get("hourly_policy") == rules.HOURLY_POLICY:
         return _random_hour_slots(current, profile, at, rng, remaining)
     fixed = [rules.parse_at(s["planned_at"]) for s in current["plan_slots"]]
@@ -195,6 +198,67 @@ def _random_hour_slots(current, profile, at, rng, remaining):
     return sorted(d for _, slots in groups for d in slots)
 
 
+def _balanced_hour_slots(current, profile, at, rng, remaining):
+    """Versioned v2 distribution. Fit exactly the target if still feasible.
+
+    Reuse the proven 15-minute windows and 0..3 minute offsets. Each hour
+    contributes only its permitted number of remaining slots. A partial hour
+    may offer less than its normal minimum; filling later feasible hours is
+    allowed. If the full daily target cannot be reached, HOLD instead of
+    silently creating a materially different plan.
+    """
+    local = at.astimezone(rules.MSK)
+    fixed = [rules.parse_at(s["planned_at"]) for s in current["plan_slots"]]
+    groups = []
+    for hour in profile["allowed_hours"]:
+        start = local.replace(hour=hour, minute=0, second=0, microsecond=0)
+        lo, hi = rules.hourly_bounds(profile, hour)
+        known = rules.confirmed_counts(current, start)["hour"]
+        candidates = [(start + timedelta(minutes=m+rng.randrange(4))).astimezone(timezone.utc)
+                      for m in (2,17,32,47)]
+        candidates = [d for d in candidates if d >= at and
+                      all(abs(d-f) >= timedelta(seconds=720) for f in fixed)]
+        maximum = min(len(candidates), max(0, hi-known))
+        minimum = min(maximum, max(0, lo-known))
+        rng.shuffle(candidates)
+        groups.append([minimum, maximum, rng.randint(minimum,maximum), candidates])
+    if not sum(g[0] for g in groups) <= remaining <= sum(g[1] for g in groups):
+        raise ScheduleError("balanced daily slot target cannot be met; HOLD")
+    count = sum(g[2] for g in groups)
+    while count > remaining:
+        rng.choice([g for g in groups if g[2] > g[0]])[2] -= 1
+        count -= 1
+    while count < remaining:
+        rng.choice([g for g in groups if g[2] < g[1]])[2] += 1
+        count += 1
+    return sorted(d for _, _, n, candidates in groups for d in candidates[:n])
+
+
+def _balanced_posts(posts, variants, due, rng):
+    """All thirty approved card IDs are reserved for image posts, never plain."""
+    if len(due) != rules.OWNER_DAILY_LIMIT:
+        raise ScheduleError("balanced daily slot target cannot be met; HOLD")
+    by_id = {p["id"]:p for p in posts}
+    if (len(variants) != rules.BALANCED_CARD_COUNT
+            or any(pid not in by_id or len(values) != 1 or values[0]["variant_type"] != "card"
+                   for pid, values in variants.items())):
+        raise ScheduleError("balanced day requires 30 unique eligible cards; HOLD")
+    cards = [by_id[pid] for pid in variants]
+    if sum(bool(p["author"]) for p in cards) != rules.BALANCED_PER_CATEGORY:
+        raise ScheduleError("balanced cards require 15 attributed and 15 original; HOLD")
+    plain = []
+    for attributed in (False,True):
+        candidates = [p for p in posts if p["id"] not in variants and
+                      bool(p["author"]) == attributed]
+        if len(candidates) < rules.BALANCED_PER_CATEGORY:
+            raise ScheduleError("insufficient unique standalone posts for 15/15 ratio; HOLD")
+        rng.shuffle(candidates)
+        plain.extend(candidates[:rules.BALANCED_PER_CATEGORY])
+    chosen = cards + plain
+    rng.shuffle(chosen)
+    return chosen, {pid: values[0] for pid, values in variants.items()}
+
+
 def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commit: str,
                    profile: dict, seed: int, at: datetime, run_id: str):
     """Return one candidate append; caller must verify CAS before using it."""
@@ -218,31 +282,37 @@ def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commi
     due = _day_slots(current, profile, at, rng)
     used = {s["post_id"] for s in current["plan_slots"] if s["cycle_id"] == current["cycle_id"]}
     posts = [p for p in catalog["posts"] if p["id"] not in used and p["status"] == "approved"
-             and p["type"] == "text"][:len(due)]
-    due = due[:len(posts)]
-    # Select disjoint branded assignments only among already chosen posts.
-    # Randomly order candidates and independently shuffle media-kind priority.
-    counts = rules.confirmed_counts(current, at)
-    caps = {"card": max(0, profile["max_branded_cards_per_day"] - counts["card"]),
-            "video": max(0, profile["max_branded_videos_per_day"] - counts["video"])}
-    selected = {}
-    kinds = ["card", "video"]
-    rng.shuffle(kinds)
-    for kind in kinds:
-        options = [p for p in posts if p["id"] not in selected
-                   and content.utf16_units(content.render_text(p)) <= content.CAPTION_LIMIT
-                   and any(v["variant_type"] == kind for v in eligible_variants.get(p["id"], []))]
-        rng.shuffle(options)
-        for post in options[:caps[kind]]:
-            selected[post["id"]] = rng.choice([v for v in eligible_variants[post["id"]]
-                                              if v["variant_type"] == kind])
+             and p["type"] == "text"]
+    if rules.balanced_policy(profile):
+        posts, selected = _balanced_posts(posts, eligible_variants, due, rng)
+    else:
+        posts = posts[:len(due)]
+        due = due[:len(posts)]
+        # Select disjoint branded assignments only among already chosen posts.
+        # Randomly order candidates and independently shuffle media-kind priority.
+        counts = rules.confirmed_counts(current, at)
+        caps = {"card": max(0, profile["max_branded_cards_per_day"] - counts["card"]),
+                "video": max(0, profile["max_branded_videos_per_day"] - counts["video"])}
+        selected = {}
+        kinds = ["card", "video"]
+        rng.shuffle(kinds)
+        for kind in kinds:
+            options = [p for p in posts if p["id"] not in selected
+                       and content.utf16_units(content.render_text(p)) <= content.CAPTION_LIMIT
+                       and any(v["variant_type"] == kind for v in eligible_variants.get(p["id"], []))]
+            rng.shuffle(options)
+            for post in options[:caps[kind]]:
+                selected[post["id"]] = rng.choice([v for v in eligible_variants[post["id"]]
+                                                  if v["variant_type"] == kind])
     assignments = []
-    for post, planned_at in zip(posts, due):
-        cta = rng.randrange(100) < profile["cta_percent"]
+    footer_mode=rules.footer_policy(profile)
+    flags=rules.footer_flags(profile,seed,len(due)) if footer_mode else None
+    for i, (post, planned_at) in enumerate(zip(posts, due)):
+        cta = flags[i] if flags is not None else rng.randrange(100) < profile["cta_percent"]
         slot_id = str(uuid5(UUID(current["cycle_id"]), "TASK-004/" + _ts(planned_at)))
         assignments.append(_assignment(post, selected.get(post["id"]), repo_root,
                                        content_commit=content_commit, cta=cta,
-                                       slot_id=slot_id, due=planned_at))
+                                       slot_id=slot_id, due=planned_at,footer_mode=footer_mode))
     return state.schedule_day(current, date=day, profile=profile, seed=seed,
                               assignments=assignments, at=_ts(at), run_id=run_id)
 
@@ -264,15 +334,16 @@ def _verify_assignment(slot, catalog, variants, repo_root, content_commit):
         if variant is None:
             raise ScheduleError("scheduled variant no longer approved")
     due = rules.parse_at(slot["planned_at"])
+    footer_mode=rules.footer_policy(slot["profile"])
     args = dict(content_commit=content_commit, cta=assignment["cta_planned"],
-                slot_id=slot["slot_id"], due=due)
+                slot_id=slot["slot_id"], due=due,footer_mode=footer_mode)
     actual = _assignment(post, variant, repo_root, **args)
     if actual == assignment:
         return _materialize(post, variant)[0]
     # Compatibility only for already-persisted historical plans, and only if
     # every field (including exact payload and media digests) matches the old
     # algorithm. Never rewrite a plan or relax the reservation check.
-    if (variant is not None and rules.local_day(due) <= _LAST_CAPTIONED_PLAN_DAY
+    if (variant is not None and not footer_mode and rules.local_day(due) <= _LAST_CAPTIONED_PLAN_DAY
             and _assignment(post, variant, repo_root, **args, legacy_caption=True) == assignment):
         return _materialize(post, variant, legacy_caption=True)[0]
     raise ScheduleError("scheduled payload or metadata changed")
@@ -337,7 +408,7 @@ class Scheduler:
                        and rules.parse_at(s["planned_at"]) <= now]
             timely = [s for s in pending if s["date"] == rules.local_day(now)
                       and (current["last_confirmed_at"] is None or rules.parse_at(s["planned_at"]) > rules.parse_at(current["last_confirmed_at"]))
-                      and (s["profile"].get("hourly_policy") != rules.HOURLY_POLICY or rules.local_hour(rules.parse_at(s["planned_at"])) == rules.local_hour(now))
+                      and (not rules.day_night_policy(s["profile"]) or rules.local_hour(rules.parse_at(s["planned_at"])) == rules.local_hour(now))
                       and now <= rules.parse_at(s["planned_at"]) +
                       timedelta(seconds=s["profile"]["max_lateness_seconds"])]
             newest = max(timely, key=lambda s: s["planned_at"]) if timely else None

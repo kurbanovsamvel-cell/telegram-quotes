@@ -140,7 +140,7 @@ def validate_approval(a):
     if a["format"]==1:
         require(set(a)==common and a["text_only"] is True)
     else:
-        require(a["format"]==2 and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
+        require(a["format"] in (2,3) and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
         cp.state._sha(a["variants_sha256"],cp.state.HEX64)
     cp._date(a["day"]);cp.state._sha(a["csv_sha256"],cp.state.HEX64)
 
@@ -152,7 +152,8 @@ def _bundle_at(files,oid,day,root):
     if approval["format"]==1:
         bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
     else:
-        bundle=media.ApprovedMediaBundle(day,oid,approval["csv_sha256"],raw,
+        kind=media.ApprovedCardBundle if approval["format"]==3 else media.ApprovedMediaBundle
+        bundle=kind(day,oid,approval["csv_sha256"],raw,
             approval["variants_sha256"],files.blob(oid,media.VARIANTS))
         bundle.variants(root)
     bundle.catalog(root)
@@ -201,7 +202,7 @@ class RegularStore:
         got=self._read()
         require(got.anchor==ready and cp.encode(got.record)==cp.encode(change.record))
         return Snapshot(got.state_head,cp.projection(got.record))
-    def rotate(self,bundle,root,*,at,run_id):
+    def rotate(self,bundle,root,*,at,run_id,footer_enabled=True):
         v=self._read()
         require(self.files.head(CONTENT)==bundle.commit)
         verified=approved_bundle(self.files,bundle.day,root)
@@ -210,7 +211,7 @@ class RegularStore:
             require(callable(self.files.media_reader))
             bundle.materialize(root,self.files.media_reader)
         change=cp.rollover(v.record,bundle,root,at=at,run_id=run_id,
-                           read_blob=lambda p:self.files.blob(v.state_head,p))
+                           read_blob=lambda p:self.files.blob(v.state_head,p),footer_enabled=footer_enabled)
         return self._save(v,change)
     def pinned_bundle(self,root):
         v=self._read()
@@ -234,7 +235,8 @@ def make_approval(bundle,root,*,owner_approved):
     a={"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,"approved":True,"text_only":True}
     if isinstance(bundle,media.ApprovedMediaBundle):
         bundle.variants(root)
-        a.update(format=2,text_only=False,variants_sha256=bundle.variants_sha256)
+        a.update(format=3 if isinstance(bundle,media.ApprovedCardBundle) else 2,
+                 text_only=False,variants_sha256=bundle.variants_sha256)
     validate_approval(a)
     return journal._encode(a)
 

@@ -113,7 +113,7 @@ def _change(old,new,extra):
     projection(new)
     return Change(chain(encode(old)),new,{CHECKPOINT:encode(new),**extra})
 
-def rollover(record,bundle,root,*,at,run_id,read_blob):
+def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     """Archive old checkpoint + update only touched index buckets atomically.
     Existing planned-but-unsent slots are retired without reuse on rollover.
     Uncertain attempts and rejections demand operator reconciliation.
@@ -141,8 +141,17 @@ def rollover(record,bundle,root,*,at,run_id,read_blob):
     require(at>=earliest)
     variants=media.variant_list(bundle,root)
     variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
-    profile=rt.day_night_profile(media_enabled=isinstance(bundle,media.ApprovedMediaBundle))
-    if variants:
+    balanced=isinstance(bundle,media.ApprovedCardBundle)
+    require(type(footer_enabled) is bool)
+    if balanced and footer_enabled:
+        carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
+        profile=rt.footer_profile(carry)
+    else:
+        # Legacy profile is retained for isolated verification of old plans.
+        # The live path always uses the default footer-enabled behavior.
+        profile=rt.balanced_profile() if balanced else rt.day_night_profile(
+            media_enabled=isinstance(bundle,media.ApprovedMediaBundle))
+    if variants and not balanced:
         # Maximize use of approved media without exceeding available slots.
         # Shuffle the chosen posts again so branded formats are not clustered.
         slots=len(scheduler._day_slots(base,profile,at,random.Random(seed)))
@@ -174,7 +183,18 @@ def rollover(record,bundle,root,*,at,run_id,read_blob):
 
 def check_bundle(record,bundle,root):
     require((record["day"],record["commit"],record["csv_sha256"])==(bundle.day,bundle.commit,bundle.sha256))
-    return bundle.catalog(root)
+    catalog=bundle.catalog(root)
+    if record["events"] and rules.balanced_policy(record["events"][0]["profile"]):
+        require(isinstance(bundle,media.ApprovedCardBundle))
+        posts={p["id"]:p for p in catalog["posts"]}
+        cards={v["post_id"] for v in bundle.variants(root)}
+        assignments=record["events"][0]["assignments"]
+        for kind in ("plain","card"):
+            group=[a for a in assignments if a["variant_type"]==kind]
+            require(len(group)==rules.BALANCED_CARD_COUNT)
+            require(all(a["post_id"] in posts and (a["post_id"] in cards)==(kind=="card") for a in group))
+            require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==rules.BALANCED_PER_CATEGORY)
+    return catalog
 
 def append(record,candidate):
     current=projection(record)

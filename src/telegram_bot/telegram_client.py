@@ -17,6 +17,12 @@ METHODS = {"text": "sendMessage", "photo": "sendPhoto",
 MIME = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
         ".webp": "image/webp", ".gif": "image/gif", ".mp4": "video/mp4"}
 CTA_TEXT = "📌 Подписывайся на канал: https://t.me/psy_support_office"
+# Fixed, owner-specified links. No caller-supplied URL or HTML parse mode.
+FOOTER_LINKS = (
+    ("Ссылка на канал", "https://t.me/psy_support_office"),
+    ("Сайт автора канала", "https://gestalt-online.ru/"),
+)
+FOOTER_TEXT = " | ".join(label for label, _ in FOOTER_LINKS)
 _LINK = re.compile(r"(?:https?://|www\.|(?:t|telegram)\.me/|tg://)", re.I)
 _TOKEN = re.compile(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]{20,128}", re.ASCII)
 _USERNAME = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}", re.ASCII)
@@ -119,10 +125,13 @@ def _media_bytes(post, root):
     return suffix, data
 
 
-def _multipart(target, caption, field_name, suffix, data):
+def _multipart(target, caption, field_name, suffix, data, *, caption_entities=()):
     fields = [("chat_id", str(target).encode("utf-8"))]
     if caption:
         fields.append(("caption", caption.encode("utf-8")))
+    if caption_entities:
+        fields.append(("caption_entities", json.dumps(caption_entities, ensure_ascii=False,
+            separators=(",", ":"), allow_nan=False).encode("utf-8")))
     # Deterministic harmless ASCII boundary; reject any collision with parts.
     digest = hashlib.sha256(data).hexdigest()
     counter = 0
@@ -157,16 +166,38 @@ class Publication:
     media_sha256: str | None
     payload_digest: str
     cta_planned: bool
+    entities: tuple = ()
+    disable_preview: bool = False
 
     def __repr__(self):
         return "Publication(<redacted>)"
 
 
+def _footer_payload(kind, text):
+    """Telegram text_link entities use UTF-16 code-unit offsets.
+
+    Preserve raw quote text literally (no HTML or Markdown parser). An image
+    must have no quote caption; its selected CTA is exactly the two links.
+    """
+    if kind not in ("text","photo") or kind=="photo" and text:
+        raise ClientError("invalid footer payload")
+    if FOOTER_TEXT in text:
+        raise ClientError("duplicate footer text")
+    prefix=text+"\n\n" if kind=="text" else ""
+    offset=content.utf16_units(prefix)
+    entities=[]
+    for label,url in FOOTER_LINKS:
+        length=content.utf16_units(label)
+        entities.append({"type":"text_link","offset":offset,"length":length,"url":url})
+        offset+=length+content.utf16_units(" | ")
+    return prefix+FOOTER_TEXT,tuple(entities)
+
+
 def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
-                        cta_planned: bool) -> Publication:
+                        cta_planned: bool, footer_mode: bool=False) -> Publication:
     """Pure local payload preflight: no client, secrets, or transport needed."""
     try:
-        if type(cta_planned) is not bool:
+        if type(cta_planned) is not bool or type(footer_mode) is not bool:
             raise ClientError("CTA requires an explicit plan decision")
         content.validate_catalog(catalog, repo_root)
         post = next((p for p in catalog["posts"]
@@ -178,7 +209,14 @@ def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
         limit = content.TEXT_LIMIT if kind == "text" else content.CAPTION_LIMIT
         if content.utf16_units(text) > limit:
             raise ClientError("rendered text exceeds limit")
-        if cta_planned and post["text"] and post["cta_policy"] == "inherit" and not _LINK.search(text):
+        entities=()
+        disable_preview=False
+        if footer_mode and cta_planned:
+            text,entities=_footer_payload(kind,text)
+            disable_preview=kind=="text"
+            if content.utf16_units(text)>limit:
+                raise ClientError("exact footer exceeds payload limit")
+        elif cta_planned and post["text"] and post["cta_policy"] == "inherit" and not _LINK.search(text):
             extended = text + "\n\n" + CTA_TEXT
             if content.utf16_units(extended) <= limit:
                 text = extended
@@ -191,13 +229,18 @@ def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
             media_sha = hashlib.sha256(data).hexdigest()
         # Hash semantic bytes of exact rendered request without chat_id/token;
         # multipart framing is not semantic and would encode the target.
-        canonical = json.dumps({"method": METHODS[kind], "text": text,
-                                "media_sha256": media_sha, "cta_planned": cta_planned,
-                                "suffix": suffix}, ensure_ascii=False, sort_keys=True,
-                               separators=(",", ":"), allow_nan=False).encode("utf-8")
+        semantic={"method": METHODS[kind], "text": text,
+                  "media_sha256": media_sha, "cta_planned": cta_planned, "suffix": suffix}
+        # Only selected new footers add fields to the semantic digest. Legacy
+        # and unselected requests preserve their exact original hashes/bytes.
+        if entities:
+            semantic["entities" if kind=="text" else "caption_entities"]=entities
+            if disable_preview: semantic["link_preview_options"]={"is_disabled":True}
+        canonical=json.dumps(semantic,ensure_ascii=False,sort_keys=True,
+                             separators=(",", ":"),allow_nan=False).encode("utf-8")
         return Publication(METHODS[kind], kind, text, suffix, data, post_id,
                            content.content_digest(post), media_sha,
-                           hashlib.sha256(canonical).hexdigest(), cta_planned)
+                           hashlib.sha256(canonical).hexdigest(), cta_planned,entities,disable_preview)
     except Exception:
         raise ClientError("post preparation failed") from None
 
@@ -219,18 +262,21 @@ class TelegramClient:
         return "TelegramClient(<redacted>)"
 
     def prepare(self, catalog: dict, repo_root: Path, *, post_id: str,
-                cta_planned: bool) -> PreparedPost:
+                cta_planned: bool, footer_mode: bool=False) -> PreparedPost:
         """Prepare exact immutable request body before reservation; no transport."""
         try:
             publication = prepare_publication(catalog, repo_root, post_id=post_id,
-                                              cta_planned=cta_planned)
+                                              cta_planned=cta_planned,footer_mode=footer_mode)
             if publication.kind == "text":
                 content_type = "application/json"
-                body = json.dumps({"chat_id": self._target, "text": publication.text},
-                                  ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                payload={"chat_id":self._target,"text":publication.text}
+                if publication.entities: payload["entities"]=publication.entities
+                if publication.disable_preview: payload["link_preview_options"]={"is_disabled":True}
+                body=json.dumps(payload,ensure_ascii=False,separators=(",", ":"),allow_nan=False).encode("utf-8")
             else:
                 content_type, body = _multipart(self._target, publication.text, publication.kind,
-                                                publication.suffix, publication.data)
+                                                publication.suffix, publication.data,
+                                                caption_entities=publication.entities)
             return PreparedPost(publication.method, content_type, body, publication.post_id,
                                 publication.digest, publication.media_sha256,
                                 publication.payload_digest, publication.cta_planned, self._binding)

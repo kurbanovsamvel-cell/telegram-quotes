@@ -75,8 +75,14 @@ class PublisherService:
             snapshot = _verified(self._store.read())
             if system_failure_blocked(snapshot.state):
                 raise PublishError("publisher blocked by configuration failure")
+            options={}
+            if schedule_assignment is not None:
+                from . import schedule_rules
+                pinned_slot=next(s for s in snapshot.state["plan_slots"] if s["slot_id"]==slot_id)
+                if schedule_rules.footer_policy(pinned_slot["profile"]):
+                    options["footer_mode"]=True
             prepared = self._client.prepare(catalog, repo_root, post_id=post_id,
-                                            cta_planned=cta_planned)
+                                            cta_planned=cta_planned,**options)
             # Fresh UTC read after all payload/bytes preparation, immediately
             # before building candidate and attempting CAS.
             current_time = self._now()

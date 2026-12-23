@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import random
+import unicodedata
 from uuid import UUID, uuid5
 
 from . import content, scheduler, state, schedule_rules as rules, remote_sharded_trial as pilot
@@ -21,6 +22,7 @@ from .live_text_trial import TEXT as PILOT_TEXT
 from .telegram_client import prepare_publication
 
 POST_COUNT = 100
+ATTRIBUTED_COUNT = 50
 MAX_CSV_BYTES = 256 * 1024
 NAMESPACE = UUID("b1d49a89-e954-47cb-b969-89ab2f1e8d92")
 KNOWN_LEGACY_LAST = "Любовь – единственный ответ на человеческое одиночество"
@@ -70,17 +72,37 @@ class ApprovedTextBundle:
         check(len(rows) == POST_COUNT, "daily CSV must contain exactly 100 rows")
         posts = []
         seen = set()
+        attributed = 0
         for row in rows:
-            check(len(row) == 2 and row[1] == "", "only original unattributed text is allowed")
-            text = row[0]
+            check(len(row) == 2, "daily CSV requires exactly text and author fields")
+            text, author_field = row
+            author = None
+            if author_field:
+                # The CSV stores the author's line with a single ASCII hyphen
+                # prefix; the renderer supplies the en dash. The name itself
+                # must be nonempty and cannot introduce another line/prefix.
+                check(author_field.startswith("-"), "invalid daily author prefix")
+                author = author_field[1:]
+                check(bool(author) and author[0].isalpha() and author == author.strip()
+                      and all(c.isalpha() or unicodedata.category(c).startswith("M")
+                              or c in " .-–'’" for c in author),
+                      "invalid daily author name")
+                attributed += 1
             key = text_key(text)
             check(bool(key) and text == text.strip() and "—" not in text and "\n" not in text and "\r" not in text)
             check(key not in seen, "duplicate daily text")
             seen.add(key)
-            posts.append({"id": stable_id(text), "type":"text", "text":text, "author":None,
-                          "source":"Оригинальная редакционная фраза проекта; не цитата известного автора.",
+            posts.append({"id": stable_id(text), "type":"text", "text":text, "author":author,
+                          # Owner approval pins the CSV bytes, not independent
+                          # verification of a quotation. Sources and rights
+                          # must be verified by the editor before approval.
+                          "source":("Автор указан в утверждённом суточном CSV; первоисточник требует редакционной проверки."
+                                    if author else "Оригинальная редакционная фраза проекта; не цитата известного автора."),
                           "attribution_status":"unverified", "status":"approved", "tags":[],
                           "media":None, "cta_policy":"never"})
+        # Historical all-original bundles and their immutable digests remain
+        # replayable; a mixed package must implement the exact 50/50 policy.
+        check(attributed in (0, ATTRIBUTED_COUNT), "daily CSV requires 50 attributed and 50 original rows")
         catalog = {"schema_version":1,"posts":posts}
         content.validate_catalog(catalog, root)
         for post in posts:
@@ -112,6 +134,22 @@ def day_night_profile(*, media_enabled=False):
              max_lateness_seconds=600)
     return p
 
+def balanced_profile():
+    """New immutable plan: 30 captionless pictures and 30 standalone texts."""
+    p = day_night_profile()
+    p.update(hourly_policy=rules.BALANCED_HOURLY_POLICY,
+             max_branded_cards_per_day=rules.BALANCED_CARD_COUNT)
+    return p
+
+
+def footer_profile(carry):
+    """New immutable footer-bearing profile; legacy v1/v2 remain distinct."""
+    p=balanced_profile()
+    p.update(hourly_policy=rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
+    rules.validate_profile(p)
+    return p
+
+
 def pilot_prefix(current):
     """Require the genuine shape of a confirmed single pilot, without reset.
 
@@ -140,11 +178,17 @@ def _check_regular_history(current):
         check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
               "unsupported regular event")
         if action == "schedule_day":
-            check(e["date"] > start_day and e["profile"] in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True)))
+            p=e["profile"]; footer=rules.footer_policy(p)
+            check(e["date"] > start_day and
+                  (p==footer_profile(p["footer_carry"]) if footer else
+                   p in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile())))
+            text_only=p in (profile(),day_night_profile())
             for a in e["assignments"]:
-                check(not a["cta_planned"])
-                if e["profile"] in (profile(), day_night_profile()):
+                check(not a["cta_planned"] or footer)
+                if text_only:
                     check(a["variant_type"] == "plain" and a["media_sha256"] is None)
+                if rules.balanced_policy(p):
+                    check(a["variant_type"] in ("plain", "card"), "balanced policy forbids public video")
                 check(a["post_id"] not in assigned)
                 assigned.add(a["post_id"])
     for s in current["plan_slots"]:
