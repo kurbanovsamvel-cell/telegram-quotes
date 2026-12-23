@@ -173,10 +173,20 @@ def pilot_prefix(current):
 def _check_regular_history(current):
     start_day = pilot_prefix(current)
     assigned = set()
+    previous=None
     for e in current["journal"][4:]:
         action = e["action"]
-        check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
+        check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire","reconcile_rejected"},
               "unsupported regular event")
+        if action=="reconcile_rejected":
+            check(previous is not None and previous["action"]=="unknown"
+                  and e["slot_id"]==previous["slot_id"] and e["attempt_id"]==previous["attempt_id"]
+                  and e["owner_approved"] is True and e["retry_after"] is None,
+                  "only explicit owner-verified unknown-not-sent reconciliation")
+        if previous is not None and previous["action"]=="reconcile_rejected":
+            check(action=="expire" and e["slot_id"]==previous["slot_id"],
+                  "owner-reconciled slot must expire without retry")
+        previous=e
         if action == "schedule_day":
             p=e["profile"]; footer=rules.footer_policy(p)
             check(e["date"] > start_day and

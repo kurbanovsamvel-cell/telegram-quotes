@@ -1,7 +1,7 @@
 """TASK-023 fixed-scope GitHub CAS and daily approved content reader.
 Injected GraphQL executor only, no credential acquisition, network factory,
 branch creation or live activation. Ready witness pins exact state commit and
-full checkpoint digest. Any uncertainty is HOLD, never automatic repair.
+full checkpoint digest. Only durable exact confirmation proofs allow recovery.
 """
 from __future__ import annotations
 
@@ -27,6 +27,10 @@ HEAD_QUERY="""query RegularHead($owner:String!,$name:String!,$ref:String!) {
 BLOB_QUERY="""query RegularBlob($owner:String!,$name:String!,$expression:String!) {
  repository(owner:$owner,name:$name) { nameWithOwner object(expression:$expression) {
  __typename ... on Blob { oid byteSize isBinary isTruncated text } } } }"""
+COMMIT_QUERY="""query RegularCommit($owner:String!,$name:String!,$expression:String!) {
+ repository(owner:$owner,name:$name) { nameWithOwner object(expression:$expression) {
+ __typename ... on Commit { oid repository { nameWithOwner } changedFilesIfAvailable
+ parents(first:2) { totalCount nodes { oid } } } } } }"""
 RATE_QUERY="query RegularRate { rateLimit { limit remaining resetAt cost } }"
 CAS=remote.CAS_MUTATION.replace("AppendPublicationState","AppendRegularCheckpoint")
 obj,sha,repo=remote._object,remote._sha,remote._repository
@@ -43,12 +47,24 @@ def _validate_anchor(raw):
     a=journal._decode(raw,4096)
     require(type(a) is dict and a.get("phase") in {"ready","pending"})
     expected={"phase","commit","digest","revision"}
-    require(set(a)==(expected if a["phase"]=="ready" else expected|{"next_digest","next_revision"}))
+    if a["phase"]=="ready":
+        require(set(a)==expected)
+    else:
+        expected|={"next_digest","next_revision"}
+        require(set(a) in (expected,expected|{"confirm_event"}))
     sha(a["commit"]);cp.state._sha(a["digest"],cp.state.HEX64)
     require(type(a["revision"]) is int and 4<=a["revision"]<=cp.MAX_GLOBAL_REVISION)
     if a["phase"]=="pending":
         cp.state._sha(a["next_digest"],cp.state.HEX64)
         require(type(a["next_revision"]) is int and a["next_revision"]==a["revision"]+1)
+        if "confirm_event" in a:
+            e=a["confirm_event"]
+            require(type(e) is dict and set(e)=={"revision","action","at","run_id","cycle_id",
+                    "slot_id","attempt_id","message_id","confirmed_at"} and e["action"]=="confirm")
+            require(type(e["revision"]) is int and 1<=e["revision"]<=cp.MAX_LOCAL_EVENTS
+                    and type(e["message_id"]) is int and 0<e["message_id"]<=2**63-1)
+            for key in ("run_id","cycle_id","slot_id","attempt_id"): cp.state._uuid(e[key])
+            require(cp.state._at(e["confirmed_at"])<=cp.state._at(e["at"]))
     return a
 
 def allowed(query,variables):
@@ -61,6 +77,9 @@ def allowed(query,variables):
         if query==RATE_QUERY: return variables=={}
         if query==HEAD_QUERY:
             return set(variables)==set(PREFIX)|{"ref"} and all(variables[k]==v for k,v in PREFIX.items()) and variables["ref"] in {"refs/heads/"+x for x in (STATE,WITNESS,CONTENT)}
+        if query==COMMIT_QUERY:
+            if set(variables)!=set(PREFIX)|{"expression"} or any(variables[k]!=v for k,v in PREFIX.items()): return False
+            sha(variables["expression"]);return True
         if query==BLOB_QUERY:
             if set(variables)!=set(PREFIX)|{"expression"} or any(variables[k]!=v for k,v in PREFIX.items()): return False
             oid,path=variables["expression"].split(":",1);sha(oid)
@@ -121,6 +140,15 @@ class GitHubFiles:
         require(len(raw)==b["byteSize"] and remote._object_oid(b"blob",raw)==sha(b["oid"]))
         return raw
 
+    def verify_single_change(self,commit,before):
+        c=obj(self._repository(COMMIT_QUERY,{**PREFIX,"expression":sha(commit)},"object"),
+              "__typename","oid","repository","changedFilesIfAvailable","parents")
+        require(c["__typename"]=="Commit" and c["oid"]==commit)
+        repo(c["repository"])
+        parents=remote._parents(c["parents"])
+        require(len(parents)==1 and obj(parents[0],"oid")["oid"]==before)
+        require(type(c["changedFilesIfAvailable"]) is int and c["changedFilesIfAvailable"]==1)
+
     def cas(self,branch,before,additions):
         v={"input":{"branch":{"repositoryNameWithOwner":remote.REPOSITORY,"branchName":branch},
                     "expectedHeadOid":before,"message":{"headline":HEADLINE},
@@ -176,7 +204,7 @@ class Verified:
     record:dict
 
 class RegularStore:
-    """No genesis or repair. Requires separately commissioned ready checkpoint."""
+    """No genesis; recover only witnessed exact confirmations."""
     def __init__(self,files):
         self.files=files
     def _read(self):
@@ -195,13 +223,65 @@ class RegularStore:
     def _save(self,v,change):
         require(change.before_digest==v.anchor["digest"] and change.record["revision"]==v.anchor["revision"]+1)
         pending={**v.anchor,"phase":"pending","next_digest":cp.chain(change.additions[cp.CHECKPOINT]),"next_revision":change.record["revision"]}
-        wh=self.files.cas(WITNESS,v.witness_head,{ANCHOR:journal._encode(pending)})
+        # Only a validated confirmation append has a replayable proof.
+        events=change.record["events"]
+        if events and events[-1]["action"]=="confirm" and set(change.additions)=={cp.CHECKPOINT}:
+            pending["confirm_event"]=events[-1]
+        encoded=journal._encode(pending)
+        _validate_anchor(encoded)
+        wh=self.files.cas(WITNESS,v.witness_head,{ANCHOR:encoded})
         sh=self.files.cas(STATE,v.state_head,change.additions)
         ready={"phase":"ready","commit":sh,"digest":pending["next_digest"],"revision":pending["next_revision"]}
         self.files.cas(WITNESS,wh,{ANCHOR:journal._encode(ready)})
         got=self._read()
         require(got.anchor==ready and cp.encode(got.record)==cp.encode(change.record))
         return Snapshot(got.state_head,cp.projection(got.record))
+    def recover_confirmation(self):
+        """One bounded repair; no Telegram access. Call only after live guards.
+        A durable witness event authenticates the exact append under the same
+        protected-writer trust model as normal confirmation. Never infer a send.
+        """
+        wh=self.files.head(WITNESS)
+        a=_validate_anchor(self.files.blob(wh,ANCHOR))
+        if a["phase"]=="ready":
+            return False
+        require("confirm_event" in a)
+        before=self.files.blob(a["commit"],cp.CHECKPOINT)
+        require(type(before) is bytes and cp.chain(before)==a["digest"])
+        old=cp.decode(before);require(old["revision"]==a["revision"])
+        candidate=cp.projection(old)
+        cp.state._apply(candidate,a["confirm_event"])
+        change=cp.append(old,candidate)
+        expected=change.additions[cp.CHECKPOINT]
+        require(set(change.additions)=={cp.CHECKPOINT} and change.record["revision"]==a["next_revision"]
+                and cp.chain(expected)==a["next_digest"])
+        sh=self.files.head(STATE)
+        require(self.files.head(WITNESS)==wh and self.files.head(STATE)==sh)
+        if sh==a["commit"]:
+            sh=self.files.cas(STATE,sh,change.additions)
+        else:
+            require(self.files.blob(sh,cp.CHECKPOINT)==expected)
+            self.files.verify_single_change(sh,a["commit"])
+        require(self.files.head(WITNESS)==wh and self.files.head(STATE)==sh
+                and self.files.blob(sh,cp.CHECKPOINT)==expected)
+        ready={"phase":"ready","commit":sh,"digest":a["next_digest"],"revision":a["next_revision"]}
+        self.files.cas(WITNESS,wh,{ANCHOR:journal._encode(ready)})
+        got=self._read()
+        require(got.anchor==ready and cp.encode(got.record)==expected)
+        return True
+
+    def reconcile_unknown_not_sent(self,expected_sha,*,slot_id,attempt_id,owner_approved,at,run_id):
+        v=self._read()
+        require(v.state_head==expected_sha)
+        return self._save(v,cp.reconcile_unknown_not_sent(v.record,slot_id=slot_id,attempt_id=attempt_id,
+                                                         owner_approved=owner_approved,at=at,run_id=run_id))
+
+    def expire_reconciled(self,expected_sha,*,slot_id,attempt_id,owner_approved,at,run_id):
+        v=self._read()
+        require(v.state_head==expected_sha)
+        return self._save(v,cp.expire_reconciled(v.record,slot_id=slot_id,attempt_id=attempt_id,
+                                                owner_approved=owner_approved,at=at,run_id=run_id))
+
     def rotate(self,bundle,root,*,at,run_id,footer_enabled=True):
         v=self._read()
         require(self.files.head(CONTENT)==bundle.commit)

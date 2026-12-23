@@ -1,4 +1,4 @@
-"""TASK-024 release candidate. GitHub only, approved text and media, no automatic repair.
+"""TASK-024 release candidate. GitHub only, approved text and media, exact confirmation-only recovery.
 The schedule is inert without an exact owner-set release/date variable.
 """
 from __future__ import annotations
@@ -173,10 +173,15 @@ def main():
             print("PASS: regular checkpoint commissioned; no Telegram call.");return 0
         store=gh.RegularStore(files)
         now=lambda:datetime.now(timezone.utc)
-        stage="READY_JOURNAL";v=store._read()
+        stage="READY_JOURNAL"
         day=rules.local_day(now())
         if date.fromisoformat(day)<start:
             print("IDLE: approved start date not reached.");return 3 if os.environ.get("REG_SESSION_KIND") in {"schedule","session","continue"} else 0
+        if gh._validate_anchor(files.blob(files.head(gh.WITNESS),gh.ANCHOR))["phase"]=="pending":
+            stage="CONFIRM_RECOVERY";rate_guard(executor)
+            require(store.recover_confirmation())
+            print("RECOVERED: exact witnessed confirmation; no Telegram call.");return 0
+        v=store._read()
         current=cp.projection(v.record)
         if any(s["status"] in {"reserved","unknown","rejected"} for s in current["plan_slots"]) or any(e["action"]=="reject" for e in v.record["events"]):
             print("HOLD: unresolved or rejected attempt; owner review required.");return 2
@@ -199,14 +204,30 @@ def main():
         stage="TARGET_VERIFIED";bot=os.environ.get("BOT_TOKEN","");target=os.environ.get("CHANNEL_ID","")
         pilot.verify_target(bot,target)
         client=TelegramClient(token=bot,target=target,transport=ApprovedTransport(
-            TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True)))
-        stage="TICK";result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=str(uuid4()))
+            TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True,regular_photo_timeout=True)))
+        stage="TICK";run_id=str(uuid4());result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id)
         if result.status=="confirmed":
             print("CONFIRMED: regular publication, message_id =",result.outcome.message_id);return 0
         if result.status in {"idle","deferred"}:
             print("IDLE: no eligible slot.");return 0
         print("HOLD: no further sends without review.");return 2
     except Exception:
+        if stage=="TICK":
+            # Never repeat a Telegram call. Only finalize a persisted proof.
+            try:
+                guard(os.environ,checkout)
+                preflight(checkout,mode,updated,lambda p:get(p,token))
+                rate_guard(executor)
+                if store.recover_confirmation():
+                    print("RECOVERED: exact witnessed confirmation; no repeat Telegram call.");return 0
+                # Last witness CAS/readback may have succeeded despite a lost
+                # response. Only this tick's confirmed run ID is sufficient.
+                verified=store._read()
+                events=verified.record["events"]
+                if events and events[-1]["action"]=="confirm" and events[-1]["run_id"]==run_id:
+                    print("RECOVERED: already-ready confirmation for this tick; no repeat Telegram call.");return 0
+            except Exception:
+                pass
         print("HOLD: regular runtime at "+stage+"; inspect journal and witness; do not retry an uncertain send.")
         return 1
     finally:
