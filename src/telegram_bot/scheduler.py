@@ -145,6 +145,8 @@ def _day_slots(current, profile, at, rng):
         return []
     counts = rules.confirmed_counts(current, at)
     remaining = max(0, profile["daily_limit"] - counts["total"])
+    if profile.get("hourly_policy") == rules.HOURLY_POLICY:
+        return _random_hour_slots(current, profile, at, rng, remaining)
     fixed = [rules.parse_at(s["planned_at"]) for s in current["plan_slots"]]
     result = []
     spacing = timedelta(seconds=profile["planned_interval_seconds"])
@@ -165,6 +167,32 @@ def _day_slots(current, profile, at, rng):
             fixed.append(due)
             selected += 1
     return result
+
+
+def _random_hour_slots(current, profile, at, rng, remaining):
+    """Draw counts first; trim random extras, never a full late hour to zero.
+    15-minute windows with independent 0..3 minute offsets guarantee 12-minute
+    planned spacing even across hours. Partial hours/content scarcity may prune.
+    """
+    local = at.astimezone(rules.MSK)
+    groups = []
+    for hour in profile["allowed_hours"]:
+        start = local.replace(hour=hour, minute=0, second=0, microsecond=0)
+        lo, hi = rules.hourly_bounds(profile, hour)
+        known = rules.confirmed_counts(current, start)["hour"]
+        candidates = [(start + timedelta(minutes=m+rng.randrange(4))).astimezone(timezone.utc)
+                      for m in (2,17,32,47)]
+        fixed = [rules.parse_at(s["planned_at"]) for s in current["plan_slots"]]
+        candidates = [d for d in candidates if d >= at and all(abs(d-f) >= timedelta(seconds=720) for f in fixed)]
+        minimum = min(len(candidates), max(0, lo-known))
+        count = min(len(candidates), max(0, rng.randint(lo,hi)-known))
+        rng.shuffle(candidates)
+        groups.append([minimum, candidates[:count]])
+    while sum(len(g[1]) for g in groups) > remaining:
+        extras = [g for g in groups if len(g[1]) > g[0]]
+        nonempty = [g for g in groups if g[1]]
+        rng.choice(extras or nonempty)[1].pop()
+    return sorted(d for _, slots in groups for d in slots)
 
 
 def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commit: str,
@@ -290,7 +318,7 @@ class Scheduler:
         except Exception:
             raise ScheduleError("day plan not verified; no publication") from None
 
-    def tick(self, catalog, variants, repo_root, *, content_commit, run_id):
+    def tick(self, catalog, variants, repo_root, *, content_commit, run_id, expire_limit=None):
         """At most one send. No automatic cycle, plan regeneration or catch-up."""
         try:
             snapshot = self._read()
@@ -308,12 +336,13 @@ class Scheduler:
                        and s["status"] in {"planned", "rejected"} and "assignment" in s
                        and rules.parse_at(s["planned_at"]) <= now]
             timely = [s for s in pending if s["date"] == rules.local_day(now)
+                      and (current["last_confirmed_at"] is None or rules.parse_at(s["planned_at"]) > rules.parse_at(current["last_confirmed_at"]))
+                      and (s["profile"].get("hourly_policy") != rules.HOURLY_POLICY or rules.local_hour(rules.parse_at(s["planned_at"])) == rules.local_hour(now))
                       and now <= rules.parse_at(s["planned_at"]) +
                       timedelta(seconds=s["profile"]["max_lateness_seconds"])]
             newest = max(timely, key=lambda s: s["planned_at"]) if timely else None
-            for slot in pending:
-                if newest is not None and slot["slot_id"] == newest["slot_id"]:
-                    continue
+            obsolete = [s for s in pending if newest is None or s["slot_id"] != newest["slot_id"]]
+            for slot in sorted(obsolete,key=lambda s:s["planned_at"])[:expire_limit]:
                 candidate = state.expire_slot(snapshot.state, slot_id=slot["slot_id"],
                                               at=_ts(now), run_id=run_id)
                 snapshot = self._commit(snapshot, candidate)

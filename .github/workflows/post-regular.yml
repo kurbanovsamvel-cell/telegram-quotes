@@ -1,11 +1,11 @@
 name: Regular text publisher
 on:
   schedule:
-    - cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'
+    - cron: '7 * * * *'
   workflow_dispatch:
     inputs:
       mode:
-        description: Read-only inspection, authorized commissioning, or one guarded normal tick
+        description: Inspect, commission, one guarded tick, or hourly session
         required: true
         type: choice
         default: inspect
@@ -13,6 +13,12 @@ on:
           - inspect
           - commission
           - tick
+          - session
+          - continue
+      session_hour:
+        description: Internal successor UTC hour (YYYY-MM-DDTHH); leave empty otherwise
+        required: false
+        type: string
       release_sha:
         description: Exact reviewed main commit
         required: true
@@ -26,7 +32,7 @@ on:
         required: true
         type: string
       confirmation:
-        description: "Commission: COMMISSION REGULAR; one manual tick: RUN REGULAR TICK"
+        description: "Commission: COMMISSION REGULAR; tick: RUN REGULAR TICK; session: START REGULAR SESSION"
         required: false
         type: string
 permissions:
@@ -71,9 +77,11 @@ jobs:
           REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
           REG_CONFIRM: ${{ inputs.confirmation }}
   tick:
-    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && startsWith(vars.TELEGRAM_REGULAR_RELEASE_024, format('{0}:', github.sha)) && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.mode == 'tick' && inputs.confirmation == 'RUN REGULAR TICK' && github.actor == 'kurbanovsamvel-cell' && github.triggering_actor == 'kurbanovsamvel-cell' && inputs.release_sha == github.sha && vars.TELEGRAM_REGULAR_RELEASE_024 == format('{0}:{1}:{2}', inputs.release_sha, inputs.start_day, inputs.ruleset_updated)))
+    if: github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.run_attempt == 1 && startsWith(vars.TELEGRAM_REGULAR_RELEASE_024, format('{0}:', github.sha)) && (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.release_sha == github.sha && vars.TELEGRAM_REGULAR_RELEASE_024 == format('{0}:{1}:{2}', inputs.release_sha, inputs.start_day, inputs.ruleset_updated) && ((github.actor == 'kurbanovsamvel-cell' && github.triggering_actor == 'kurbanovsamvel-cell' && ((inputs.mode == 'tick' && inputs.confirmation == 'RUN REGULAR TICK') || (inputs.mode == 'session' && inputs.confirmation == 'START REGULAR SESSION'))) || (github.actor == 'github-actions[bot]' && github.triggering_actor == 'github-actions[bot]' && inputs.mode == 'continue' && inputs.confirmation == 'CONTINUE REGULAR SESSION'))))
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 70
+    outputs:
+      next_hour: ${{ steps.session.outputs.next_hour }}
     permissions:
       contents: write
       actions: read
@@ -81,14 +89,39 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: PYTHONPATH=src python3 -m telegram_bot.live_regular
+      - id: session
+        run: PYTHONUNBUFFERED=1 PYTHONPATH=src python3 -m telegram_bot.regular_session
         env:
           GH_TOKEN: ${{ github.token }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
           REG_MODE: tick
+          REG_SESSION_KIND: ${{ github.event_name == 'schedule' && 'schedule' || inputs.mode }}
+          REG_SESSION_HOUR: ${{ inputs.session_hour }}
           REGULAR_RELEASE: ${{ vars.TELEGRAM_REGULAR_RELEASE_024 }}
           REG_RELEASE_SHA: ${{ inputs.release_sha }}
           REG_START_DAY: ${{ inputs.start_day }}
           REG_RULESET_UPDATED: ${{ inputs.ruleset_updated }}
           REG_CONFIRM: ${{ inputs.confirmation }}
+  successor:
+    needs: tick
+    if: needs.tick.result == 'success' && needs.tick.outputs.next_hour != '' && github.repository == 'kurbanovsamvel-cell/telegram-quotes' && github.ref == 'refs/heads/main' && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NEXT_HOUR: ${{ needs.tick.outputs.next_hour }}
+          RELEASE: ${{ vars.TELEGRAM_REGULAR_RELEASE_024 }}
+        run: |
+          set -euo pipefail
+          [[ "$NEXT_HOUR" == "$(date -u +%Y-%m-%dT%H)" ]]
+          IFS=: read -r sha day stamp <<< "$RELEASE"
+          [[ "$sha" == "$GITHUB_SHA" ]]
+          [[ "$(gh api repos/kurbanovsamvel-cell/telegram-quotes/git/ref/heads/main --jq .object.sha)" == "$sha" ]]
+          gh workflow run post-regular.yml --repo kurbanovsamvel-cell/telegram-quotes --ref main \
+            -f mode=continue -f release_sha="$sha" -f start_day="$day" -f ruleset_updated="$stamp" \
+            -f confirmation='CONTINUE REGULAR SESSION' -f session_hour="$NEXT_HOUR"

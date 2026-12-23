@@ -7,6 +7,7 @@ import copy
 
 MSK = ZoneInfo("Europe/Moscow")
 BOUNDARY_GUARD = 120  # conservative guard; transport still absent
+HOURLY_POLICY = "msk-day-night-v1"
 OWNER_DAILY_LIMIT = 60  # owner decision 2026-12-22, new plans only
 DEFAULT_PROFILE = {
     "publication_enabled": False, "allowed_hours": list(range(24)),
@@ -26,8 +27,14 @@ def profile_defaults():
 
 
 def validate_profile(profile):
-    if type(profile) is not dict or set(profile) != set(DEFAULT_PROFILE):
+    if type(profile) is not dict or set(profile) not in (set(DEFAULT_PROFILE), set(DEFAULT_PROFILE) | {"hourly_policy"}):
         raise ScheduleError("invalid scheduler profile")
+    modern = "hourly_policy" in profile
+    if modern and (profile["hourly_policy"] != HOURLY_POLICY or
+                   profile["min_per_hour"] != 1 or profile["max_per_hour"] != 4 or
+                   profile["daily_limit"] != OWNER_DAILY_LIMIT or
+                   profile["planned_interval_seconds"] != 720 or profile["min_interval_seconds"] != 720):
+        raise ScheduleError("invalid day/night policy")
     if profile["publication_enabled"] is not False or profile["repeat_policy"] != "pause":
         raise ScheduleError("offline profile only; cycle repetition requires approval")
     for key, maximum in (("allowed_hours", 23), ("allowed_weekdays", 6)):
@@ -35,7 +42,7 @@ def validate_profile(profile):
         if (type(values) is not list or any(type(x) is not int or not 0 <= x <= maximum for x in values)
                 or values != sorted(set(values))):
             raise ScheduleError("invalid allowed window")
-    for key, lo, hi in (("min_per_hour", 1, 3), ("max_per_hour", 1, 3),
+    for key, lo, hi in (("min_per_hour", 1, 3), ("max_per_hour", 1, 4 if modern else 3),
                         ("daily_limit", 0, 72), ("min_interval_seconds", 60, 86400),
                         ("planned_interval_seconds", 60, 86400), ("max_lateness_seconds", 0, 3600),
                         ("cta_percent", 0, 100), ("max_branded_cards_per_day", 0, 15),
@@ -55,6 +62,11 @@ def validate_new_profile(profile):
     if profile["daily_limit"] > OWNER_DAILY_LIMIT:
         raise ScheduleError("new profile exceeds owner daily limit")
 
+
+def hourly_bounds(profile, hour):
+    if profile.get("hourly_policy") == HOURLY_POLICY:
+        return (2, 4) if 8 <= hour < 23 else (1, 2)
+    return profile["min_per_hour"], profile["max_per_hour"]
 
 def local_day(at):
     return at.astimezone(MSK).date().isoformat()
@@ -109,6 +121,8 @@ def reservation_allowed(current, slot, at):
     if (local_day(at) != slot["date"] or not allowed(profile, at)
             or not due <= at <= due + timedelta(seconds=profile["max_lateness_seconds"])):
         raise ScheduleError("slot outside scheduling window")
+    if profile.get("hourly_policy") == HOURLY_POLICY and local_hour(at) != local_hour(due):
+        raise ScheduleError("slot must publish inside its Moscow hour")
     # Do not start close to a local hour/date boundary. A future real transport
     # must enforce a tighter end-to-end bound; actual receipt can still be later.
     local = at.astimezone(MSK)
@@ -127,7 +141,7 @@ def reservation_allowed(current, slot, at):
         if at - parse_at(current["last_confirmed_at"]) < timedelta(seconds=profile["min_interval_seconds"]):
             raise ScheduleError("minimum interval not reached")
     counts = confirmed_counts(current, at)
-    if counts["total"] >= profile["daily_limit"] or counts["hour"] >= profile["max_per_hour"]:
+    if counts["total"] >= profile["daily_limit"] or counts["hour"] >= hourly_bounds(profile, local_hour(at)[1])[1]:
         raise ScheduleError("publication quota reached")
     kind = slot["assignment"]["variant_type"]
     if (kind == "card" and counts["card"] >= profile["max_branded_cards_per_day"]

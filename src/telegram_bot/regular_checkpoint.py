@@ -141,7 +141,7 @@ def rollover(record,bundle,root,*,at,run_id,read_blob):
     require(at>=earliest)
     variants=media.variant_list(bundle,root)
     variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
-    profile=rt.media_profile() if isinstance(bundle,media.ApprovedMediaBundle) else rt.profile()
+    profile=rt.day_night_profile(media_enabled=isinstance(bundle,media.ApprovedMediaBundle))
     if variants:
         # Maximize use of approved media without exceeding available slots.
         # Shuffle the chosen posts again so branded formats are not clustered.

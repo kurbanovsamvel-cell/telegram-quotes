@@ -109,14 +109,17 @@ class GuardTests(TestCase):
                         ("GITHUB_REF","refs/heads/dev/telegram-schedule")):
             with self.subTest(key=key),self.assertRaises(Exception):
                 live.guard({**e,key:bad},SHA)
-    def test_manual_tick_workflow_same_job_and_no_dispatch_loop(self):
+    def test_manual_tick_and_limited_successor(self):
         s=(ROOT/".github/workflows/post-regular.yml").read_text()
-        self.assertIn("cron: '3,8,13,18,23,28,33,38,43,48,53,58 * * * *'",s)
+        self.assertIn("cron: '7 * * * *'",s)
         self.assertIn("inputs.mode == 'tick'",s)
         self.assertIn("inputs.confirmation == 'RUN REGULAR TICK'",s)
         self.assertIn("github.triggering_actor == 'kurbanovsamvel-cell'",s)
         self.assertIn("vars.TELEGRAM_REGULAR_RELEASE_024 == format('{0}:{1}:{2}'",s)
-        self.assertNotIn("actions: write",s)
+        self.assertEqual(s.count("actions: write"),1)
+        self.assertIn("needs.tick.result == 'success'",s)
+        self.assertIn("steps.session.outputs.next_hour",s)
+        self.assertIn("inputs.mode == 'continue'",s)
         self.assertEqual(s.count("REG_MODE: tick"),1)
         self.assertIn("group: post-quote",s)
     def test_commission_requires_phrase(self):

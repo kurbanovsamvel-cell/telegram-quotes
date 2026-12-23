@@ -106,6 +106,12 @@ def media_profile():
     return p
 
 
+def day_night_profile(*, media_enabled=False):
+    p = media_profile() if media_enabled else profile()
+    p.update(hourly_policy=rules.HOURLY_POLICY, max_per_hour=4, planned_interval_seconds=720,
+             max_lateness_seconds=600)
+    return p
+
 def pilot_prefix(current):
     """Require the genuine shape of a confirmed single pilot, without reset.
 
@@ -134,10 +140,10 @@ def _check_regular_history(current):
         check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
               "unsupported regular event")
         if action == "schedule_day":
-            check(e["date"] > start_day and e["profile"] in (profile(), media_profile()))
+            check(e["date"] > start_day and e["profile"] in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True)))
             for a in e["assignments"]:
                 check(not a["cta_planned"])
-                if e["profile"] == profile():
+                if e["profile"] in (profile(), day_night_profile()):
                     check(a["variant_type"] == "plain" and a["media_sha256"] is None)
                 check(a["post_id"] not in assigned)
                 assigned.add(a["post_id"])
@@ -166,5 +172,5 @@ def plan_day(current, bundle, root, *, at, run_id):
     seed = bundle_seed(bundle)
     random.Random(seed).shuffle(posts)
     return scheduler.build_day_plan(current, {"schema_version":1,"posts":posts}, [], root,
-                                    content_commit=bundle.commit, profile=profile(), seed=seed,
+                                    content_commit=bundle.commit, profile=day_night_profile(), seed=seed,
                                     at=at, run_id=run_id)

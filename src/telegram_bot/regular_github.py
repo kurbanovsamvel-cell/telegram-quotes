@@ -245,17 +245,8 @@ def day_tick(store,bundle,root,*,clock,client,run_id):
     now=rt.scheduler._utc(clock())
     require(rt.rules.local_day(now)==bundle.day)
     catalog=store.pinned_catalog(bundle,root)
-    # Bound expired-slot maintenance after an outage. No catch-up batch.
+    # Bound maintenance but never let expired backlog starve a valid current slot.
     snapshot=store.read()
-    pending=[s for s in snapshot.state["plan_slots"] if s["status"] in {"planned","rejected"}
-             and rt.rules.parse_at(s["planned_at"])<=now]
-    if len(pending)>3:
-        if any(s["status"] in {"reserved","unknown"} for s in snapshot.state["plan_slots"]):
-            return rt.scheduler.TickResult("blocked")
-        for slot in sorted(pending,key=lambda s:s["planned_at"])[:3]:
-            candidate=cp.state.expire_slot(snapshot.state,slot_id=slot["slot_id"],at=cp.state._utc(now),run_id=run_id)
-            snapshot=store.compare_and_swap(snapshot.sha,candidate)
-        return rt.scheduler.TickResult("idle")
     variants=media.variant_list(bundle,root)
     if variants:
         from datetime import timedelta
@@ -268,7 +259,7 @@ def day_tick(store,bundle,root,*,clock,client,run_id):
         require(callable(store.files.media_reader))
         bundle.materialize(root,store.files.media_reader,ids=ids)
     return rt.scheduler.Scheduler(store=store,client=client,clock=clock).tick(
-        catalog,variants,root,content_commit=bundle.commit,run_id=run_id)
+        catalog,variants,root,content_commit=bundle.commit,run_id=run_id,expire_limit=3)
 
 class RegularGraphQLExecutor:
     """Fixed HTTPS endpoint; real factory allowed only by explicit release gate."""
