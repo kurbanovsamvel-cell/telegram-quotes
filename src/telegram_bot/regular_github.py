@@ -202,7 +202,7 @@ class RegularStore:
         got=self._read()
         require(got.anchor==ready and cp.encode(got.record)==cp.encode(change.record))
         return Snapshot(got.state_head,cp.projection(got.record))
-    def rotate(self,bundle,root,*,at,run_id):
+    def rotate(self,bundle,root,*,at,run_id,footer_enabled=True):
         v=self._read()
         require(self.files.head(CONTENT)==bundle.commit)
         verified=approved_bundle(self.files,bundle.day,root)
@@ -211,7 +211,7 @@ class RegularStore:
             require(callable(self.files.media_reader))
             bundle.materialize(root,self.files.media_reader)
         change=cp.rollover(v.record,bundle,root,at=at,run_id=run_id,
-                           read_blob=lambda p:self.files.blob(v.state_head,p))
+                           read_blob=lambda p:self.files.blob(v.state_head,p),footer_enabled=footer_enabled)
         return self._save(v,change)
     def pinned_bundle(self,root):
         v=self._read()

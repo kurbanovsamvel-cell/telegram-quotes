@@ -142,6 +142,14 @@ def balanced_profile():
     return p
 
 
+def footer_profile(carry):
+    """New immutable footer-bearing profile; legacy v1/v2 remain distinct."""
+    p=balanced_profile()
+    p.update(hourly_policy=rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
+    rules.validate_profile(p)
+    return p
+
+
 def pilot_prefix(current):
     """Require the genuine shape of a confirmed single pilot, without reset.
 
@@ -170,12 +178,16 @@ def _check_regular_history(current):
         check(action in {"schedule_day","reserve_scheduled","confirm","reject","unknown","expire"},
               "unsupported regular event")
         if action == "schedule_day":
-            check(e["date"] > start_day and e["profile"] in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile()))
+            p=e["profile"]; footer=rules.footer_policy(p)
+            check(e["date"] > start_day and
+                  (p==footer_profile(p["footer_carry"]) if footer else
+                   p in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile())))
+            text_only=p in (profile(),day_night_profile())
             for a in e["assignments"]:
-                check(not a["cta_planned"])
-                if e["profile"] in (profile(), day_night_profile()):
+                check(not a["cta_planned"] or footer)
+                if text_only:
                     check(a["variant_type"] == "plain" and a["media_sha256"] is None)
-                if e["profile"] == balanced_profile():
+                if rules.balanced_policy(p):
                     check(a["variant_type"] in ("plain", "card"), "balanced policy forbids public video")
                 check(a["post_id"] not in assigned)
                 assigned.add(a["post_id"])

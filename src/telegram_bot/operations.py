@@ -352,7 +352,8 @@ def tick_dry_run(current,catalog,variants,repo_root,control_root,*,profile,heart
             result['status']='deferred';return result
         effective=scheduler._verify_assignment(newest,catalog,variants,repo_root,content_commit)
         a=newest['assignment']
-        prepared=prepare_publication(effective,repo_root,post_id=a['post_id'],cta_planned=a['cta_planned'])
+        prepared=prepare_publication(effective,repo_root,post_id=a['post_id'],cta_planned=a['cta_planned'],
+                                     footer_mode=rules.footer_policy(newest['profile']))
         if prepared.payload_digest!=a['payload_digest'] or prepared.media_sha256!=a['media_sha256']:
             _fail('dry-run pinned payload mismatch')
         # Validate a hypothetical reservation against the authoritative state

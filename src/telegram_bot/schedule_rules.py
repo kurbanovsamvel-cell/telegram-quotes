@@ -4,11 +4,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import copy
+from random import Random
 
 MSK = ZoneInfo("Europe/Moscow")
 BOUNDARY_GUARD = 120  # conservative guard; transport still absent
 HOURLY_POLICY = "msk-day-night-v1"
 BALANCED_HOURLY_POLICY = "msk-day-night-balanced-30-v2"
+FOOTER_HOURLY_POLICY = "msk-day-night-balanced-30-footer-v3"
 BALANCED_CARD_COUNT = 30
 BALANCED_PLAIN_COUNT = 30
 BALANCED_PER_CATEGORY = 15
@@ -31,16 +33,55 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") == BALANCED_HOURLY_POLICY
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY)
+
+
+def footer_policy(profile):
+    return profile.get("hourly_policy") == FOOTER_HOURLY_POLICY
+
+
+def footer_flags(profile, seed, count):
+    """Deterministic links every 10..15 planned slots, across plan boundaries."""
+    if (not footer_policy(profile) or type(seed) is not int or not 0 <= seed < 2**63 or
+            type(count) is not int or not 0 <= count <= OWNER_DAILY_LIMIT):
+        raise ScheduleError("invalid footer plan")
+    carry=profile.get("footer_carry")
+    if type(carry) is not int or not 0 <= carry < 15:
+        raise ScheduleError("invalid footer carry")
+    rng=Random(seed ^ 0x464F4F544552)
+    flags=[False]*count
+    index=rng.randint(max(10,carry+1),15)-carry
+    while index<=count:
+        flags[index-1]=True
+        index+=rng.randint(10,15)
+    return flags
+
+
+def footer_tail(event):
+    """Count immutable planned slots after the previous footer (not sends)."""
+    if not footer_policy(event["profile"]):
+        return 0
+    flags=[a["cta_planned"] for a in event["assignments"]]
+    if flags!=footer_flags(event["profile"],event["seed"],len(flags)) or not any(flags):
+        raise ScheduleError("invalid prior footer plan")
+    return len(flags)-1-max(i for i,flag in enumerate(flags) if flag)
 
 
 def validate_profile(profile):
-    if type(profile) is not dict or set(profile) not in (set(DEFAULT_PROFILE), set(DEFAULT_PROFILE) | {"hourly_policy"}):
+    if type(profile) is not dict or set(profile) not in (
+            set(DEFAULT_PROFILE), set(DEFAULT_PROFILE) | {"hourly_policy"},
+            set(DEFAULT_PROFILE) | {"hourly_policy","footer_carry"}):
         raise ScheduleError("invalid scheduler profile")
+    if footer_policy(profile):
+        carry=profile.get("footer_carry")
+        if type(carry) is not int or not 0<=carry<15:
+            raise ScheduleError("invalid footer carry")
+    elif "footer_carry" in profile:
+        raise ScheduleError("footer carry requires its versioned policy")
     modern = "hourly_policy" in profile
     if modern and (not day_night_policy(profile) or
                    profile["min_per_hour"] != 1 or profile["max_per_hour"] != 4 or

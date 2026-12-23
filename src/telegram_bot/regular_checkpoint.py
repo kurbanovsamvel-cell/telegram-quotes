@@ -113,7 +113,7 @@ def _change(old,new,extra):
     projection(new)
     return Change(chain(encode(old)),new,{CHECKPOINT:encode(new),**extra})
 
-def rollover(record,bundle,root,*,at,run_id,read_blob):
+def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     """Archive old checkpoint + update only touched index buckets atomically.
     Existing planned-but-unsent slots are retired without reuse on rollover.
     Uncertain attempts and rejections demand operator reconciliation.
@@ -142,8 +142,15 @@ def rollover(record,bundle,root,*,at,run_id,read_blob):
     variants=media.variant_list(bundle,root)
     variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
     balanced=isinstance(bundle,media.ApprovedCardBundle)
-    profile=rt.balanced_profile() if balanced else rt.day_night_profile(
-        media_enabled=isinstance(bundle,media.ApprovedMediaBundle))
+    require(type(footer_enabled) is bool)
+    if balanced and footer_enabled:
+        carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
+        profile=rt.footer_profile(carry)
+    else:
+        # Legacy profile is retained for isolated verification of old plans.
+        # The live path always uses the default footer-enabled behavior.
+        profile=rt.balanced_profile() if balanced else rt.day_night_profile(
+            media_enabled=isinstance(bundle,media.ApprovedMediaBundle))
     if variants and not balanced:
         # Maximize use of approved media without exceeding available slots.
         # Shuffle the chosen posts again so branded formats are not clustered.

@@ -140,7 +140,7 @@ class BalancedPackTests(TestCase):
         approval=json.loads(self.files.blob(self.oid,gh.APPROVAL))
         self.assertEqual(approval["format"],3)
         posts={p["id"]:p for p in self.bundle.catalog(self.root)["posts"]}
-        plan=self.store.rotate(self.bundle,self.root,at=DAY1+timedelta(minutes=7),run_id=uid()).state
+        plan=self.store.rotate(self.bundle,self.root,at=DAY1+timedelta(minutes=7),run_id=uid(),footer_enabled=False).state
         assignments=plan["journal"][-1]["assignments"]
         self.assertEqual(len(assignments),60)
         self.assertEqual(Counter((a["variant_type"],bool(posts[a["post_id"]]["author"])) for a in assignments),
