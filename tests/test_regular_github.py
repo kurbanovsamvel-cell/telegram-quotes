@@ -1,13 +1,14 @@
 """TASK-023 — GitHub protocol simulation, never network."""
 import base64
 import hashlib
+import json
 from datetime import timedelta
 from unittest import TestCase
 from unittest.mock import patch
 from telegram_bot import regular_checkpoint as cp, regular_github as gh, regular_text as rt
 from telegram_bot import remote_state as remote, state, schedule_rules as rules, telegram_client as tg
 from telegram_bot import sharded_git_journal as journal
-from test_regular_text import confirmed_pilot, ROOT, DAY0, uid, ts
+from test_regular_text import confirmed_pilot, ROOT, DAY0, uid, ts, mixed_rows, rows_bytes
 
 class FakeGitHub:
     def __init__(self):
@@ -83,6 +84,37 @@ class CheckpointTests(TestCase):
         self.assertEqual(v.record["last_message_id"],124)
         self.assertEqual(v.record["pilot"],plan["journal"][:4])
         self.assertEqual(self.fake.writes,[gh.WITNESS,gh.STATE,gh.WITNESS]*3)
+    def test_approved_mixed_text_bundle_through_rollover_tick_and_transport(self):
+        self.now=DAY0+timedelta(days=1)
+        self.bundle=self.publish_content(self.now,rows_bytes(mixed_rows(self.raw)))
+        posts={p["id"]:p for p in self.bundle.catalog(ROOT)["posts"]}
+        plan=self.rotate().state
+        assignments=plan["journal"][-1]["assignments"]
+        # Sample both forms at their pinned slots. The regular regression suite
+        # already covers exhaustive replay, including maintenance of missed slots.
+        picked=sorted([next(a for a in assignments if bool(posts[a["post_id"]]["author"])==kind)
+                       for kind in (False,True)],key=lambda a:a["planned_at"])
+        seen=set(); attributed=0
+        original_send=self.transport.send
+        def send(req):
+            nonlocal attributed
+            payload=json.loads(req.body)
+            post=posts[assignment["post_id"]]
+            expected=post["text"]+("\n– "+post["author"] if post["author"] else "")
+            self.assertEqual(payload["text"],expected)
+            self.assertTrue(req.url.endswith("/sendMessage"))
+            self.assertNotIn(post["id"],seen);seen.add(post["id"])
+            attributed+=bool(post["author"])
+            return original_send(req)
+        with patch.object(self.transport,"send",side_effect=send):
+            for assignment in picked:
+                self.now=rules.parse_at(assignment["planned_at"])
+                self.assertEqual(self.tick().status,"confirmed")
+        self.assertEqual(attributed,1)
+        self.assertEqual(len(seen),2)
+        self.assertEqual(self.store._read().record["last_message_id"],123+len(picked))
+        self.assertEqual(self.store._read().record["pilot"],plan["journal"][:4])
+
     def test_next_day_archives_and_dedups(self):
         first=self.first()
         self.tick()

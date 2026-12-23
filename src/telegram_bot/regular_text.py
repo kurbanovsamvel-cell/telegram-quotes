@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import random
+import unicodedata
 from uuid import UUID, uuid5
 
 from . import content, scheduler, state, schedule_rules as rules, remote_sharded_trial as pilot
@@ -21,6 +22,7 @@ from .live_text_trial import TEXT as PILOT_TEXT
 from .telegram_client import prepare_publication
 
 POST_COUNT = 100
+ATTRIBUTED_COUNT = 50
 MAX_CSV_BYTES = 256 * 1024
 NAMESPACE = UUID("b1d49a89-e954-47cb-b969-89ab2f1e8d92")
 KNOWN_LEGACY_LAST = "Любовь – единственный ответ на человеческое одиночество"
@@ -70,17 +72,37 @@ class ApprovedTextBundle:
         check(len(rows) == POST_COUNT, "daily CSV must contain exactly 100 rows")
         posts = []
         seen = set()
+        attributed = 0
         for row in rows:
-            check(len(row) == 2 and row[1] == "", "only original unattributed text is allowed")
-            text = row[0]
+            check(len(row) == 2, "daily CSV requires exactly text and author fields")
+            text, author_field = row
+            author = None
+            if author_field:
+                # The CSV stores the author's line with a single ASCII hyphen
+                # prefix; the renderer supplies the en dash. The name itself
+                # must be nonempty and cannot introduce another line/prefix.
+                check(author_field.startswith("-"), "invalid daily author prefix")
+                author = author_field[1:]
+                check(bool(author) and author[0].isalpha() and author == author.strip()
+                      and all(c.isalpha() or unicodedata.category(c).startswith("M")
+                              or c in " .-–'’" for c in author),
+                      "invalid daily author name")
+                attributed += 1
             key = text_key(text)
             check(bool(key) and text == text.strip() and "—" not in text and "\n" not in text and "\r" not in text)
             check(key not in seen, "duplicate daily text")
             seen.add(key)
-            posts.append({"id": stable_id(text), "type":"text", "text":text, "author":None,
-                          "source":"Оригинальная редакционная фраза проекта; не цитата известного автора.",
+            posts.append({"id": stable_id(text), "type":"text", "text":text, "author":author,
+                          # Owner approval pins the CSV bytes, not independent
+                          # verification of a quotation. Sources and rights
+                          # must be verified by the editor before approval.
+                          "source":("Автор указан в утверждённом суточном CSV; первоисточник требует редакционной проверки."
+                                    if author else "Оригинальная редакционная фраза проекта; не цитата известного автора."),
                           "attribution_status":"unverified", "status":"approved", "tags":[],
                           "media":None, "cta_policy":"never"})
+        # Historical all-original bundles and their immutable digests remain
+        # replayable; a mixed package must implement the exact 50/50 policy.
+        check(attributed in (0, ATTRIBUTED_COUNT), "daily CSV requires 50 attributed and 50 original rows")
         catalog = {"schema_version":1,"posts":posts}
         content.validate_catalog(catalog, root)
         for post in posts:

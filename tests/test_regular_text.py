@@ -1,11 +1,15 @@
 """TASK-022 no network: actual pilot logic and sharded regular rehearsal."""
 from datetime import datetime, timedelta, timezone
+import csv
+import hashlib
+import io
+import json
 from pathlib import Path
 from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from telegram_bot import regular_text as rt, regular_fixture as rf, state, scheduler
+from telegram_bot import regular_text as rt, regular_fixture as rf, state, scheduler, content, telegram_client as tg
 from telegram_bot import sharded_git_journal as journal, schedule_rules as rules
 from telegram_bot import remote_sharded_trial as pilot, live_text_trial as live
 
@@ -16,6 +20,18 @@ DAY0=datetime(2026,12,22,21,0,tzinfo=timezone.utc)  # 23 Dec 00:00 MSK
 
 def uid(): return str(uuid4())
 def ts(at): return state._utc(at)
+
+
+# Synthetic fixture labels, not actual attributed quotations or production data.
+def rows_bytes(rows):
+    out=io.StringIO(newline="")
+    csv.writer(out,delimiter=";",lineterminator="\n").writerows(rows)
+    return out.getvalue().encode("utf-8")
+
+
+def mixed_rows(raw):
+    rows=list(csv.reader(io.StringIO(raw.decode("utf-8"),newline=""),delimiter=";"))
+    return [(text, "-Тестовый Автор" if i%2==0 else "") for i,(text,_) in enumerate(rows)]
 
 
 def confirmed_pilot():
@@ -116,6 +132,58 @@ class RegularTextTests(TestCase):
         with self.assertRaises(rt.RegularError):changed.catalog(ROOT)
         raw=self.bundle.raw.replace(b";\n",b";author\n",1)
         with self.assertRaises(rt.RegularError):rt.ApprovedTextBundle(self.bundle.day,self.bundle.commit,rt.digest(raw),raw).catalog(ROOT)
+
+    def test_legacy_catalog_matches_production_csv_and_digest(self):
+        catalog=self.bundle.catalog(ROOT)
+        self.assertEqual(self.bundle.sha256,"3eec3f24cc6fe2337e74e034cacb726067b179ce63caf0adb26ecd9b63e9ebd4")
+        # Computed off the unmodified production SHA (not a new expectation).
+        self.assertEqual(hashlib.sha256(json.dumps(catalog,ensure_ascii=False,sort_keys=True,
+            separators=(",",":")).encode()).hexdigest(),"eeb76a35c1f56da90aae8707308261a485b4fd78085270482733ca00cfdbde83")
+
+    def test_mixed_catalog_renders_author_once_without_changing_text_identity(self):
+        old=self.bundle.catalog(ROOT)
+        raw=rows_bytes(mixed_rows(self.bundle.raw))
+        bundle=rt.ApprovedTextBundle("2026-12-24",self.bundle.commit,rt.digest(raw),raw)
+        posts=bundle.catalog(ROOT)["posts"]
+        self.assertEqual(sum(p["author"] is not None for p in posts),50)
+        self.assertEqual([p["id"] for p in posts],[p["id"] for p in old["posts"]])
+        for before,post in zip(old["posts"],posts):
+            self.assertEqual(post["text"],before["text"])
+            rendered=tg.prepare_publication({"schema_version":1,"posts":[post]},ROOT,post_id=post["id"],cta_planned=False)
+            if post["author"]:
+                self.assertEqual(rendered.text,post["text"]+"\n– Тестовый Автор")
+                self.assertEqual(post["attribution_status"],"unverified")
+            else:
+                self.assertEqual(rendered.text,post["text"])
+                self.assertEqual(content.content_digest(before),content.content_digest(post))
+
+    def test_wrong_mix_and_invalid_author_fields_fail_closed(self):
+        rows=mixed_rows(self.bundle.raw)
+        def reject(values):
+            raw=rows_bytes(values)
+            with self.assertRaises((rt.RegularError,content.ValidationError,tg.ClientError)):
+                rt.ApprovedTextBundle("2026-12-24",self.bundle.commit,rt.digest(raw),raw).catalog(ROOT)
+        for i in (0,1):
+            values=rows.copy()
+            values[i]=(values[i][0],"" if i==0 else "-Тестовый Автор")
+            reject(values)
+        for author in ("Тестовый Автор","--Тестовый Автор","-","- Тестовый Автор",
+                       "-Тестовый Автор ","-Тестовый—Автор","-Тестовый\nАвтор","-Тестовый\tАвтор",
+                       "-Тестовый\u202eАвтор","-Тестовый https://example.test","-Тестовый;Автор"):
+            values=rows.copy(); values[0]=(values[0][0],author)
+            with self.subTest(author=author): reject(values)
+        values=rows.copy(); values[1]=(values[0][0],"")
+        reject(values)
+
+    def test_changed_attribution_cannot_reassign_existing_text_ids(self):
+        first=self.runtime.plan(self.bundle,ROOT).state
+        self.now=DAY0+timedelta(days=1)
+        raw=rows_bytes(mixed_rows(self.bundle.raw))
+        second=rt.ApprovedTextBundle(rules.local_day(self.now),"c"*40,rt.digest(raw),raw)
+        later=self.runtime.plan(second,ROOT).state
+        self.assertFalse({a["post_id"] for a in first["journal"][-1]["assignments"]}
+                         &{a["post_id"] for a in later["journal"][-1]["assignments"]})
+        self.assertEqual(later["journal"][:len(first["journal"])],first["journal"])
 
     def test_rotation_and_cross_day_identity(self):
         plan=self.runtime.plan(self.bundle,ROOT).state

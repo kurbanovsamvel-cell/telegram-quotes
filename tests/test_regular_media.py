@@ -1,5 +1,7 @@
 """TASK-025: media delivery through real checkpoint logic, all I/O mocked."""
 from collections import Counter
+from datetime import timedelta
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
@@ -8,7 +10,7 @@ from telegram_bot import regular_media as m, regular_github as gh, regular_check
 from telegram_bot import regular_text as rt, regular_release as rel, schedule_rules as rules
 from telegram_bot import live_regular as live, telegram_client as tg, sharded_git_journal as j
 from test_regular_github import FakeGitHub, Transport
-from test_regular_text import confirmed_pilot, ROOT, DAY0, uid
+from test_regular_text import confirmed_pilot, ROOT, DAY0, uid, mixed_rows, rows_bytes
 
 class MediaTests(TestCase):
     def setUp(self):
@@ -40,17 +42,19 @@ class MediaTests(TestCase):
         self.variants=variants
         self.bundle=self.install(variants)
         self.transport=Transport(self.store)
-        self.requests=[]
+        self.requests=[];self.text_payloads=[]
         def send(req):
             self.requests.append(req.url.rsplit("/",1)[1])
             if self.requests[-1] in ("sendPhoto", "sendVideo"):
                 self.assertNotIn(b'name="caption"', req.body)
+            else:
+                self.text_payloads.append(json.loads(req.body)["text"])
             return self.transport.send(req)
         self.client=tg.TelegramClient(token="1:"+"fixture_only_"*3,target=-123,
                     transport=live.ApprovedTransport(type("T",(),{"send":lambda _,r:send(r)})()))
-    def install(self,variants):
+    def install(self,variants,at=DAY0):
         data=j._encode(variants)
-        bundle=m.ApprovedMediaBundle(rules.local_day(DAY0),"a"*40,rt.digest(self.raw),self.raw,rt.digest(data),data)
+        bundle=m.ApprovedMediaBundle(rules.local_day(at),"a"*40,rt.digest(self.raw),self.raw,rt.digest(data),data)
         approval=gh.make_approval(bundle,self.root,owner_approved=True)
         self.oid=self.fake.put(gh.CONTENT,{gh.CSV:self.raw,gh.APPROVAL:approval,m.VARIANTS:data})
         return rel.daily_ready(self.files,bundle.day,self.root)
@@ -74,6 +78,37 @@ class MediaTests(TestCase):
         v=self.store._read()
         self.assertEqual(v.record["last_message_id"],123+len(assignments))
         self.assertEqual(v.record["pilot"],plan["journal"][:4])
+    def test_mixed_media_bundle_through_pinned_rollover_and_captionless_ticks(self):
+        day=DAY0+timedelta(days=1)
+        self.raw=rows_bytes(mixed_rows(self.raw))
+        self.bundle=self.install(self.variants,at=day)
+        posts={p["id"]:p for p in self.bundle.catalog(self.root)["posts"]}
+        self.assertEqual(sum(p["author"] is not None for p in posts.values()),50)
+        plan=self.store.rotate(self.bundle,self.root,at=day,run_id=uid()).state
+        assignments=plan["journal"][-1]["assignments"]
+        self.assertGreater(sum(bool(posts[a["post_id"]]["author"]) for a in assignments if a["variant_type"]=="card"),0)
+        self.assertGreater(sum(bool(posts[a["post_id"]]["author"]) for a in assignments if a["variant_type"]=="video"),0)
+        # Exercise attributed cards/video plus both plain text variants;
+        # the exhaustive all-original fixture remains in the previous test.
+        picked=sorted([next(a for a in assignments if a["variant_type"]==kind
+                            and bool(posts[a["post_id"]]["author"])==attributed)
+                       for kind,attributed in (("card",True),("video",True),("plain",True),("plain",False))],
+                      key=lambda a:a["planned_at"])
+        expected=[]
+        for a in picked:
+            if a["variant_type"]=="plain":
+                p=posts[a["post_id"]]
+                expected.append(p["text"]+("\n– "+p["author"] if p["author"] else ""))
+            with TemporaryDirectory() as d:
+                now=rules.parse_at(a["planned_at"])
+                b=self.store.pinned_bundle(Path(d))
+                result=gh.day_tick(self.store,b,Path(d),clock=lambda:now,client=self.client,run_id=uid())
+                self.assertEqual(result.status,"confirmed")
+        self.assertEqual(self.text_payloads,expected)
+        self.assertTrue(any("– Тестовый Автор" in t for t in expected))
+        self.assertEqual(Counter(self.requests),{"sendPhoto":1,"sendVideo":1,"sendMessage":2})
+        self.assertEqual(self.store._read().record["pilot"],plan["journal"][:4])
+
     def test_tampered_bytes_no_plan_no_send(self):
         self.assets[self.variants[0]["media"]]=b"bad"
         with self.assertRaises(Exception):self.rotate()
