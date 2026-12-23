@@ -2,9 +2,11 @@
 import base64
 import hashlib
 import json
-from datetime import timedelta
+from datetime import date, timedelta
 from unittest import TestCase
 from unittest.mock import patch
+from contextlib import ExitStack
+from telegram_bot import live_regular as live
 from telegram_bot import regular_checkpoint as cp, regular_github as gh, regular_text as rt
 from telegram_bot import remote_state as remote, state, schedule_rules as rules, telegram_client as tg
 from telegram_bot import sharded_git_journal as journal
@@ -12,7 +14,7 @@ from test_regular_text import confirmed_pilot, ROOT, DAY0, uid, ts, mixed_rows, 
 
 class FakeGitHub:
     def __init__(self):
-        self.refs={};self.trees={};self.calls=0;self.writes=[];self.fail=None
+        self.refs={};self.trees={};self.parents={};self.calls=0;self.writes=[];self.fail=None
     def put(self,branch,files):
         oid=hashlib.sha1((branch+str(len(self.trees))).encode()).hexdigest()
         self.refs[branch]=oid;self.trees[oid]=dict(files);return oid
@@ -23,6 +25,12 @@ class FakeGitHub:
         if q==gh.HEAD_QUERY:
             branch=v["ref"].removeprefix("refs/heads/")
             result={**repo,"ref":{"name":branch,"prefix":"refs/heads/","target":{"__typename":"Commit","oid":self.refs[branch],"repository":repo}}}
+        elif q==gh.COMMIT_QUERY:
+            oid=v["expression"];parent=self.parents[oid]
+            old=self.trees[parent];new=self.trees[oid]
+            count=sum(old.get(p)!=new.get(p) for p in set(old)|set(new))
+            result={**repo,"object":{"__typename":"Commit","oid":oid,"repository":repo,
+                    "changedFilesIfAvailable":count,"parents":{"totalCount":1,"nodes":[{"oid":parent}]}}}
         elif q==gh.BLOB_QUERY:
             oid,path=v["expression"].split(":",1);raw=self.trees[oid].get(path)
             b=None if raw is None else {"__typename":"Blob","oid":remote._object_oid(b"blob",raw),"byteSize":len(raw),"isBinary":False,"isTruncated":False,"text":raw.decode()}
@@ -32,7 +40,7 @@ class FakeGitHub:
             if self.refs[branch]!=before: return {"errors":[{"message":"CAS conflict"}]}
             files=dict(self.trees[before])
             adds={i["path"]:base64.b64decode(i["contents"]) for i in x["fileChanges"]["additions"]}
-            files.update(adds);oid=self.put(branch,files);self.writes.append(branch)
+            files.update(adds);oid=self.put(branch,files);self.parents[oid]=before;self.writes.append(branch)
             if self.fail==branch:
                 self.fail=None;raise TimeoutError("simulated lost ack")
             return {"data":{"createCommitOnBranch":{"commit":{"oid":oid,"repository":repo,"parents":{"totalCount":1,"nodes":[{"oid":before}]}}}}}
@@ -164,6 +172,143 @@ class CheckpointTests(TestCase):
         with self.assertRaises(Exception):self.tick()
         self.assertEqual(self.transport.sends,0)
         with self.assertRaises(Exception):self.store.read()
+    def interrupt_confirmation(self,point):
+        self.first()
+        original=self.files.cas
+        def cas(branch,before,additions):
+            if self.transport.sends:
+                if point=="before_witness" and branch==gh.WITNESS:
+                    raise TimeoutError()
+                if point=="before_state" and branch==gh.STATE:
+                    raise TimeoutError()
+                if point=="after_state" and branch==gh.STATE:
+                    original(branch,before,additions);raise TimeoutError()
+                if point=="after_pending" and branch==gh.WITNESS:
+                    original(branch,before,additions);raise TimeoutError()
+                if point=="after_ready" and branch==gh.WITNESS and b'"phase":"ready"' in additions[gh.ANCHOR]:
+                    original(branch,before,additions);raise TimeoutError()
+                if point=="before_ready" and branch==gh.WITNESS and b'"phase":"ready"' in additions[gh.ANCHOR]:
+                    raise TimeoutError()
+            return original(branch,before,additions)
+        with patch.object(self.files,"cas",side_effect=cas):
+            with self.assertRaises(Exception):self.tick()
+        self.assertEqual(self.transport.sends,1)
+
+    def verify_recovery(self):
+        # A fresh runner has no process-local Telegram outcome.
+        fresh=gh.RegularStore(gh.GitHubFiles(self.fake.execute))
+        self.assertTrue(fresh.recover_confirmation())
+        v=fresh._read()
+        self.assertEqual(v.record["last_message_id"],124)
+        self.assertEqual(v.record["revision"],7)
+        self.assertFalse(fresh.recover_confirmation())
+        self.assertEqual(self.tick().status,"idle")
+        self.assertEqual(self.transport.sends,1)
+
+    def test_confirm_before_state_recovers(self):
+        self.interrupt_confirmation("before_state")
+        self.verify_recovery()
+    def test_confirm_state_ack_lost_recovers(self):
+        self.interrupt_confirmation("after_state")
+        self.verify_recovery()
+    def test_confirm_pending_ack_lost_recovers(self):
+        self.interrupt_confirmation("after_pending")
+        self.verify_recovery()
+    def test_confirm_ready_write_lost_recovers(self):
+        self.interrupt_confirmation("before_ready")
+        self.verify_recovery()
+    def test_confirm_ready_ack_lost_already_ready(self):
+        self.interrupt_confirmation("after_ready")
+        self.assertFalse(self.store.recover_confirmation())
+        self.assertEqual(self.store._read().record["last_message_id"],124)
+        self.assertEqual(self.tick().status,"idle")
+        self.assertEqual(self.transport.sends,1)
+
+    def test_pending_reserve_no_repair(self):
+        self.first();self.fake.fail=gh.STATE
+        with self.assertRaises(Exception):self.tick()
+        before=len(self.fake.writes)
+        with self.assertRaises(Exception):self.store.recover_confirmation()
+        self.assertEqual(len(self.fake.writes),before)
+        self.assertEqual(self.transport.sends,0)
+
+    def test_pending_unknown_no_repair(self):
+        self.first();self.transport.timeout=True
+        original=self.files.cas
+        def cas(branch,before,additions):
+            if self.transport.sends and branch==gh.STATE:raise TimeoutError()
+            return original(branch,before,additions)
+        with patch.object(self.files,"cas",side_effect=cas):
+            with self.assertRaises(Exception):self.tick()
+        before=len(self.fake.writes)
+        with self.assertRaises(Exception):self.store.recover_confirmation()
+        self.assertEqual(len(self.fake.writes),before)
+        self.assertEqual(self.transport.sends,1)
+
+    def run_live(self,*,mode="tick",preflight_error=False):
+        # Actual production entrypoint, simulated GitHub transport, and explicit
+        # assertion that recovery cannot instantiate a Telegram client.
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(live,"guard",return_value=(mode,date(2026,1,1),None)))
+            stack.enter_context(patch.object(live,"preflight",side_effect=RuntimeError() if preflight_error else None))
+            stack.enter_context(patch.object(live,"rate_guard"))
+            factory=stack.enter_context(patch.object(gh,"RegularGraphQLExecutor"))
+            factory.return_value.execute=self.fake.execute
+            stack.enter_context(patch.object(live,"TelegramClient",side_effect=AssertionError("Telegram forbidden")))
+            return live.main()
+
+    def test_live_entrypoint_repairs_only_confirm(self):
+        self.interrupt_confirmation("before_state")
+        self.assertEqual(self.run_live(),0)
+        self.assertEqual(self.store._read().record["last_message_id"],124)
+        self.assertEqual(self.transport.sends,1)
+
+    def test_live_entrypoint_preflight_hold_no_repair(self):
+        self.interrupt_confirmation("before_state")
+        before=len(self.fake.writes)
+        self.assertEqual(self.run_live(preflight_error=True),1)
+        self.assertEqual(len(self.fake.writes),before)
+
+    def test_live_inspect_pending_never_repairs(self):
+        self.interrupt_confirmation("before_state")
+        before=len(self.fake.writes)
+        self.assertEqual(self.run_live(mode="inspect"),1)
+        self.assertEqual(len(self.fake.writes),before)
+
+    def test_confirm_before_proof_holds(self):
+        self.interrupt_confirmation("before_witness")
+        self.assertFalse(self.store.recover_confirmation())
+        self.assertEqual(self.tick().status,"blocked")
+        self.assertEqual(self.transport.sends,1)
+    def test_legacy_or_tampered_proof_holds(self):
+        self.interrupt_confirmation("before_state")
+        wh=self.fake.refs[gh.WITNESS]
+        a=gh._validate_anchor(self.files.blob(wh,gh.ANCHOR))
+        for mode in ("missing","digest","event"):
+            with self.subTest(mode=mode):
+                b=json.loads(json.dumps(a))
+                if mode=="missing":del b["confirm_event"]
+                if mode=="digest":b["next_digest"]="f"*64
+                if mode=="event":b["confirm_event"]["message_id"]+=1
+                self.fake.trees[wh][gh.ANCHOR]=journal._encode(b)
+                before=len(self.fake.writes)
+                with self.assertRaises(Exception):self.store.recover_confirmation()
+                self.assertEqual(len(self.fake.writes),before)
+        self.assertEqual(self.transport.sends,1)
+    def test_confirm_wrong_state_head_holds(self):
+        self.interrupt_confirmation("before_state")
+        sh=self.fake.refs[gh.STATE]
+        self.fake.put(gh.STATE,self.fake.trees[sh])
+        before=len(self.fake.writes)
+        with self.assertRaises(Exception):self.store.recover_confirmation()
+        self.assertEqual(len(self.fake.writes),before)
+    def test_confirm_extra_state_change_holds(self):
+        self.interrupt_confirmation("after_state")
+        sh=self.fake.refs[gh.STATE]
+        self.fake.trees[sh]["unexpected.txt"]=b"x"
+        before=len(self.fake.writes)
+        with self.assertRaises(Exception):self.store.recover_confirmation()
+        self.assertEqual(len(self.fake.writes),before)
     def test_stale_content_head_cannot_rotate(self):
         old=self.bundle
         self.publish_content(self.now)
