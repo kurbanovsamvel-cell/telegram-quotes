@@ -273,12 +273,14 @@ def _apply_schedule_day(state, event, at, cycle_id):
             "date": event["date"], "profile": copy.deepcopy(profile)})
 
     if rules.balanced_policy(profile):
+        if rules.heavy_policy(profile) and event["date"]<rules.HEAVY_START_DAY:
+            _fail("card-heavy policy not yet effective")
         # The immutable distribution is part of the v2 profile contract, not
         # merely a planning hint. Historical profiles retain their old caps.
         if (len(assignments) != rules.OWNER_DAILY_LIMIT
-                or kinds["card"] - counts["card"] != rules.BALANCED_CARD_COUNT
+                or kinds["card"] - counts["card"] != rules.balanced_cards(profile)
                 or kinds["video"] - counts["video"] != 0):
-            _fail("balanced plan requires 30 cards and 30 plain texts")
+            _fail("balanced plan requires exact versioned card and plain counts")
         flags=[a["cta_planned"] for a in assignments]
         if rules.footer_policy(profile):
             if flags!=rules.footer_flags(profile,event["seed"],len(assignments)):

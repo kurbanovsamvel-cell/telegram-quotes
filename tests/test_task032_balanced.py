@@ -30,10 +30,10 @@ def sample_raw(*, fresh=True):
     return rows_bytes(rows)
 
 
-def card_fixture(posts, *, png=False):
+def card_fixture(posts, *, png=False, per=15):
     selected=[]
     for authored in (False,True):
-        selected += [p for p in posts if bool(p["author"])==authored][:15]
+        selected += [p for p in posts if bool(p["author"])==authored][:per]
     cards=[];assets={}
     for i,p in enumerate(selected):
         if png:

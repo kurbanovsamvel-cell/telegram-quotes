@@ -142,10 +142,11 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     variants=media.variant_list(bundle,root)
     variants=[v for v in variants if v["post_id"] in {p["id"] for p in posts}]
     balanced=isinstance(bundle,media.ApprovedCardBundle)
-    require(type(footer_enabled) is bool)
+    heavy=isinstance(bundle,media.ApprovedCardHeavyBundle)
+    require(type(footer_enabled) is bool and (not heavy or footer_enabled))
     if balanced and footer_enabled:
         carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
-        profile=rt.footer_profile(carry)
+        profile=rt.footer_profile(carry,card_heavy=heavy)
     else:
         # Legacy profile is retained for isolated verification of old plans.
         # The live path always uses the default footer-enabled behavior.
@@ -186,14 +187,17 @@ def check_bundle(record,bundle,root):
     catalog=bundle.catalog(root)
     if record["events"] and rules.balanced_policy(record["events"][0]["profile"]):
         require(isinstance(bundle,media.ApprovedCardBundle))
+        profile=record["events"][0]["profile"]
+        require(rules.heavy_policy(profile)==isinstance(bundle,media.ApprovedCardHeavyBundle))
         posts={p["id"]:p for p in catalog["posts"]}
         cards={v["post_id"] for v in bundle.variants(root)}
         assignments=record["events"][0]["assignments"]
         for kind in ("plain","card"):
             group=[a for a in assignments if a["variant_type"]==kind]
-            require(len(group)==rules.BALANCED_CARD_COUNT)
+            count=rules.balanced_cards(profile) if kind=="card" else rules.balanced_plain(profile)
+            require(len(group)==count)
             require(all(a["post_id"] in posts and (a["post_id"] in cards)==(kind=="card") for a in group))
-            require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==rules.BALANCED_PER_CATEGORY)
+            require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==count//2)
     return catalog
 
 def append(record,candidate,*,owner_reconciliation=False):

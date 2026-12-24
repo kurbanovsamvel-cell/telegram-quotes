@@ -170,9 +170,11 @@ class FooterRolloverTests(TestCase):
         raw=rows_bytes([(text+suffix,author) for text,author in rows])
         day=rules.local_day(at)
         base=rt.ApprovedTextBundle(day,"a"*40,rt.digest(raw),raw)
-        cards,assets=balanced.card_fixture(base.catalog(self.root)["posts"])
+        heavy=day>=rules.HEAVY_START_DAY
+        cards,assets=balanced.card_fixture(base.catalog(self.root)["posts"],per=24 if heavy else 15)
         data=journal._encode(cards)
-        bundle=media.ApprovedCardBundle(day,"a"*40,rt.digest(raw),raw,rt.digest(data),data)
+        kind=media.ApprovedCardHeavyBundle if heavy else media.ApprovedCardBundle
+        bundle=kind(day,"a"*40,rt.digest(raw),raw,rt.digest(data),data)
         approval=gh.make_approval(bundle,self.root,owner_approved=True)
         oid=self.fake.put(gh.CONTENT,{gh.CSV:raw,gh.APPROVAL:approval,media.VARIANTS:data})
         self.assets[oid]=assets
@@ -226,6 +228,8 @@ class FooterRolloverTests(TestCase):
         with TemporaryDirectory() as d:
             p2=self.store.rotate(b2,Path(d),at=at,run_id=uid()).state["journal"][-1]
         self.assertEqual(p2["profile"]["footer_carry"],rules.footer_tail(event))
+        self.assertEqual(p2["profile"],rt.footer_profile(rules.footer_tail(event),card_heavy=True))
+        self.assertEqual(Counter(a["variant_type"] for a in p2["assignments"]),{"card":48,"plain":12})
         positions=[i for i,a in enumerate(assignments+p2["assignments"],1) if a["cta_planned"]]
         self.assertTrue(all(10<=y-x<=15 for x,y in zip(positions,positions[1:])))
         self.assertFalse({a["post_id"] for a in assignments}&{a["post_id"] for a in p2["assignments"]})
