@@ -10,6 +10,7 @@ import re
 import ssl
 import subprocess
 from tempfile import TemporaryDirectory
+from contextlib import nullcontext
 from datetime import date, datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -18,6 +19,7 @@ from . import live_text_trial as pilot, regular_github as gh, regular_release as
 from . import regular_checkpoint as cp, schedule_rules as rules, content, regular_media as media
 from .https_adapters import TelegramHttpsTransport
 from .telegram_client import TelegramClient
+from . import regular_mtproto as mtproto
 
 REPO=pilot.REPO
 RULESET=pilot.RULESET
@@ -43,6 +45,7 @@ def guard(env,checkout):
     mode=env.get("REG_MODE")
     require(mode in {"inspect","commission","tick"})
     if mode=="tick":
+        mtproto.transport_mode(env)
         event=env.get("GITHUB_EVENT_NAME")
         require(event in {"schedule","workflow_dispatch"})
         pin=env.get("REGULAR_RELEASE","")
@@ -202,10 +205,20 @@ def main():
             print("IDLE: no due slot.");return 0
         stage="TICK_QUOTA";rate_guard(executor)
         stage="TARGET_VERIFIED";bot=os.environ.get("BOT_TOKEN","");target=os.environ.get("CHANNEL_ID","")
-        pilot.verify_target(bot,target)
-        client=TelegramClient(token=bot,target=target,transport=ApprovedTransport(
-            TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True,regular_photo_timeout=True)))
-        stage="TICK";run_id=str(uuid4());result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id)
+        transport=mtproto.transport_mode(os.environ)
+        if transport=="mtproto":
+            # No fallback to Bot API if MTProto configuration, identity,
+            # channel mode, or send result is uncertain.
+            context=mtproto.MTProtoPublisher(backend=mtproto.TelethonBackend(
+                token=bot,target=target,api_id=os.environ.get("REG_MTPROTO_API_ID",""),
+                api_hash=os.environ.get("REG_MTPROTO_API_HASH",""),live_release=True))
+        else:
+            pilot.verify_target(bot,target)
+            context=nullcontext(TelegramClient(token=bot,target=target,transport=ApprovedTransport(
+                TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True,regular_photo_timeout=True))))
+        with context as client:
+            stage="TICK";run_id=str(uuid4())
+            result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id)
         if result.status=="confirmed":
             print("CONFIRMED: regular publication, message_id =",result.outcome.message_id);return 0
         if result.status in {"idle","deferred"}:

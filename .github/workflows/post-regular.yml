@@ -89,12 +89,27 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Install pinned MTProto dependencies (only if approved transport selected)
+        if: vars.TELEGRAM_REGULAR_TRANSPORT == 'mtproto'
+        run: |
+          set -euo pipefail
+          python3 -m venv .mtproto-venv
+          .mtproto-venv/bin/python -m pip install --disable-pip-version-check --require-hashes -r requirements-mtproto.txt
       - id: session
-        run: PYTHONUNBUFFERED=1 PYTHONPATH=src python3 -m telegram_bot.regular_session
+        run: |
+          set -euo pipefail
+          if [[ "$REG_TRANSPORT" == mtproto ]]; then
+            PYTHONUNBUFFERED=1 PYTHONPATH=src .mtproto-venv/bin/python -m telegram_bot.regular_session
+          else
+            PYTHONUNBUFFERED=1 PYTHONPATH=src python3 -m telegram_bot.regular_session
+          fi
         env:
           GH_TOKEN: ${{ github.token }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
+          REG_TRANSPORT: ${{ vars.TELEGRAM_REGULAR_TRANSPORT }}
+          REG_MTPROTO_API_ID: ${{ vars.TELEGRAM_REGULAR_TRANSPORT == 'mtproto' && secrets.MTPROTO_API_ID || '' }}
+          REG_MTPROTO_API_HASH: ${{ vars.TELEGRAM_REGULAR_TRANSPORT == 'mtproto' && secrets.MTPROTO_API_HASH || '' }}
           REG_MODE: tick
           REG_SESSION_KIND: ${{ github.event_name == 'schedule' && 'schedule' || inputs.mode }}
           REG_SESSION_HOUR: ${{ inputs.session_hour }}
