@@ -11,6 +11,10 @@ BOUNDARY_GUARD = 120  # conservative guard; transport still absent
 HOURLY_POLICY = "msk-day-night-v1"
 BALANCED_HOURLY_POLICY = "msk-day-night-balanced-30-v2"
 FOOTER_HOURLY_POLICY = "msk-day-night-balanced-30-footer-v3"
+HEAVY_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-48-footer-v4"
+HEAVY_CARD_COUNT = 48
+HEAVY_PLAIN_COUNT = 12
+HEAVY_START_DAY = "2026-12-25"
 BALANCED_CARD_COUNT = 30
 BALANCED_PLAIN_COUNT = 30
 BALANCED_PER_CATEGORY = 15
@@ -33,15 +37,27 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
 
 
 def footer_policy(profile):
-    return profile.get("hourly_policy") == FOOTER_HOURLY_POLICY
+    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
+
+
+def heavy_policy(profile):
+    return profile.get("hourly_policy")==HEAVY_FOOTER_HOURLY_POLICY
+
+
+def balanced_cards(profile):
+    return HEAVY_CARD_COUNT if heavy_policy(profile) else BALANCED_CARD_COUNT
+
+
+def balanced_plain(profile):
+    return HEAVY_PLAIN_COUNT if heavy_policy(profile) else BALANCED_PLAIN_COUNT
 
 
 def footer_flags(profile, seed, count):
@@ -91,7 +107,7 @@ def validate_profile(profile):
     balanced = balanced_policy(profile)
     if balanced and (profile["allowed_hours"] != list(range(24)) or
                      profile["allowed_weekdays"] != list(range(7)) or
-                     profile["max_branded_cards_per_day"] != BALANCED_CARD_COUNT or
+                     profile["max_branded_cards_per_day"] != balanced_cards(profile) or
                      profile["max_branded_videos_per_day"] != 0 or profile["cta_percent"] != 0):
         raise ScheduleError("invalid balanced picture/text profile")
     if profile["publication_enabled"] is not False or profile["repeat_policy"] != "pause":
@@ -104,7 +120,7 @@ def validate_profile(profile):
     for key, lo, hi in (("min_per_hour", 1, 3), ("max_per_hour", 1, 4 if modern else 3),
                         ("daily_limit", 0, 72), ("min_interval_seconds", 60, 86400),
                         ("planned_interval_seconds", 60, 86400), ("max_lateness_seconds", 0, 3600),
-                        ("cta_percent", 0, 100), ("max_branded_cards_per_day", 0, BALANCED_CARD_COUNT if balanced else 15),
+                        ("cta_percent", 0, 100), ("max_branded_cards_per_day", 0, balanced_cards(profile) if balanced else 15),
                         ("max_branded_videos_per_day", 0, 5)):
         value = profile[key]
         if type(value) is not int or not lo <= value <= hi:
@@ -206,5 +222,5 @@ def reservation_allowed(current, slot, at):
     if (kind == "card" and counts["card"] >= profile["max_branded_cards_per_day"]
             or kind == "video" and counts["video"] >= profile["max_branded_videos_per_day"]
             or balanced_policy(profile) and kind == "plain" and
-            counts["total"] - counts["card"] - counts["video"] >= BALANCED_PLAIN_COUNT):
+            counts["total"] - counts["card"] - counts["video"] >= balanced_plain(profile)):
         raise ScheduleError("branded media quota reached")

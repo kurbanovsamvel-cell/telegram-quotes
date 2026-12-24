@@ -142,10 +142,13 @@ def balanced_profile():
     return p
 
 
-def footer_profile(carry):
+def footer_profile(carry,*,card_heavy=False):
     """New immutable footer-bearing profile; legacy v1/v2 remain distinct."""
     p=balanced_profile()
-    p.update(hourly_policy=rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
+    check(type(card_heavy) is bool)
+    p.update(hourly_policy=rules.HEAVY_FOOTER_HOURLY_POLICY if card_heavy else rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
+    if card_heavy:
+        p["max_branded_cards_per_day"]=rules.HEAVY_CARD_COUNT
     rules.validate_profile(p)
     return p
 
@@ -190,7 +193,7 @@ def _check_regular_history(current):
         if action == "schedule_day":
             p=e["profile"]; footer=rules.footer_policy(p)
             check(e["date"] > start_day and
-                  (p==footer_profile(p["footer_carry"]) if footer else
+                  (p==footer_profile(p["footer_carry"],card_heavy=rules.heavy_policy(p)) if footer else
                    p in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile())))
             text_only=p in (profile(),day_night_profile())
             for a in e["assignments"]:

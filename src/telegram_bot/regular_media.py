@@ -71,6 +71,8 @@ class ApprovedMediaBundle(rt.ApprovedTextBundle):
 class ApprovedCardBundle(ApprovedMediaBundle):
     """Format-3 owner-approved pack. Private videos are not part of this bundle."""
 
+    card_count = rules.BALANCED_CARD_COUNT
+
     def catalog(self, root):
         catalog = super().catalog(root)
         require(sum(p["author"] is not None for p in catalog["posts"]) == rt.ATTRIBUTED_COUNT,
@@ -79,16 +81,25 @@ class ApprovedCardBundle(ApprovedMediaBundle):
 
     def variants(self, root):
         catalog = self.catalog(root)
-        values = self._validated_variants(root, max_count=rules.BALANCED_CARD_COUNT,
-                              caps=(("card",rules.BALANCED_CARD_COUNT),("video",0)),catalog=catalog)
-        require(len(values) == rules.BALANCED_CARD_COUNT,
-                "balanced pack requires exactly 30 approved picture variants")
-        require(len({v["media_sha256"] for v in values}) == rules.BALANCED_CARD_COUNT,
+        values = self._validated_variants(root, max_count=self.card_count,
+                              caps=(("card",self.card_count),("video",0)),catalog=catalog)
+        require(len(values) == self.card_count,
+                "balanced pack requires exact approved picture count")
+        require(len({v["media_sha256"] for v in values}) == self.card_count,
                 "balanced pack requires distinct picture bytes")
         posts = {p["id"]:p for p in catalog["posts"]}
-        require(sum(bool(posts[v["post_id"]]["author"]) for v in values) == rules.BALANCED_PER_CATEGORY,
-                "balanced pack pictures require 15 attributed and 15 original")
+        require(sum(bool(posts[v["post_id"]]["author"]) for v in values) == self.card_count//2,
+                "balanced pack pictures require equal attributed and original counts")
         return values
+
+@dataclass(frozen=True)
+class ApprovedCardHeavyBundle(ApprovedCardBundle):
+    """Format-4 approved pack: 48 public pictures, no public video."""
+    card_count=rules.HEAVY_CARD_COUNT
+
+    def catalog(self, root):
+        require(self.day>=rules.HEAVY_START_DAY,"card-heavy approval not yet effective")
+        return super().catalog(root)
 
 
 def variant_list(bundle, root):

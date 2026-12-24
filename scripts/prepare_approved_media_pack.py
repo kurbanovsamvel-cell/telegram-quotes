@@ -65,9 +65,12 @@ def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_app
         print("PASS: 100 texts, 15 verified PNG, 5 verified MP4; no network.")
         print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
 
-def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved):
-    """Format-3 public pack. Private videos are never read, copied or listed."""
+def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved, card_heavy=False):
+    """Format-3/4 public pack. Private videos are never read, copied or listed."""
     check=rt.check
+    check(type(card_heavy) is bool)
+    card_count=rules.HEAVY_CARD_COUNT if card_heavy else rules.BALANCED_CARD_COUNT
+    check(not card_heavy or day>=rules.HEAVY_START_DAY)
     check(owner_approved is True, "explicit owner approval required")
     check(hashlib.sha256(archive.read_bytes()).hexdigest()==archive_sha)
     raw=csv_path.read_bytes()
@@ -81,7 +84,7 @@ def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, 
         check(len(source_posts)==len(mapping)==rt.POST_COUNT and len(set(mapping.values()))==rt.POST_COUNT)
         check(type(variants) is list and all(v["variant_type"] in ("card","video") for v in variants))
         cards=[dict(v) for v in variants if v["variant_type"]=="card"]
-        check(len(cards)==rules.BALANCED_CARD_COUNT and len(variants)-len(cards)<=5)
+        check(len(cards)==card_count and len(variants)-len(cards)<=5)
         stage=Path(temp)/"public"
         stage.mkdir();(stage/"images").mkdir()
         base=rt.ApprovedTextBundle(day,"a"*40,expected_sha,raw)
@@ -103,14 +106,15 @@ def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, 
                         rights_approved=True,editorial_approved=True,logo_approved=True,
                         audio_approved=False)
         encoded=j._encode(cards)
-        bundle=media.ApprovedCardBundle(day,"a"*40,expected_sha,raw,rt.digest(encoded),encoded)
+        kind=media.ApprovedCardHeavyBundle if card_heavy else media.ApprovedCardBundle
+        bundle=kind(day,"a"*40,expected_sha,raw,rt.digest(encoded),encoded)
         bundle.materialize(stage,lambda *_:None)
         (stage/"quotes.csv").write_bytes(raw)
         (stage/"variants.json").write_bytes(encoded)
         (stage/"approval.json").write_bytes(gh.make_approval(bundle,stage,owner_approved=True))
         check(not out.exists())
         stage.rename(out)
-    print("PASS: format 3, 100 texts (50/50), 30 verified PNG (15/15), zero public video; no network.")
+    print(f"PASS: format {4 if card_heavy else 3}, 100 texts (50/50), {card_count} verified PNG ({card_count//2}/{card_count//2}), zero public video; no network.")
     print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
 
 
@@ -120,7 +124,9 @@ if __name__=="__main__":
     p.add_argument("--day",required=True);p.add_argument("--csv-sha256",required=True)
     p.add_argument("--archive-sha256",required=True)
     p.add_argument("--owner-approved",action="store_true")
-    p.add_argument("--balanced-cards",action="store_true",help="Format 3 public package: 30 PNG and no videos")
+    group=p.add_mutually_exclusive_group()
+    group.add_argument("--balanced-cards",action="store_true",help="Format 3 public package: 30 PNG and no videos")
+    group.add_argument("--card-heavy",action="store_true",help="Format 4 public package: 48 PNG and no videos, from Dec 25")
     a=p.parse_args()
-    operation=prepare_balanced if a.balanced_cards else prepare
-    operation(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved)
+    operation=prepare_balanced if a.balanced_cards or a.card_heavy else prepare
+    operation(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved,**({"card_heavy":True} if a.card_heavy else {}))

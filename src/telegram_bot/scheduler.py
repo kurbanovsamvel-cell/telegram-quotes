@@ -234,26 +234,29 @@ def _balanced_hour_slots(current, profile, at, rng, remaining):
     return sorted(d for _, _, n, candidates in groups for d in candidates[:n])
 
 
-def _balanced_posts(posts, variants, due, rng):
-    """All thirty approved card IDs are reserved for image posts, never plain."""
+def _balanced_posts(posts, variants, due, rng, profile=None):
+    """All approved card IDs are reserved for image posts, never plain."""
+    profile=profile or {}
+    card_count=rules.balanced_cards(profile)
+    plain_per=rules.balanced_plain(profile)//2
     if len(due) != rules.OWNER_DAILY_LIMIT:
         raise ScheduleError("balanced daily slot target cannot be met; HOLD")
     by_id = {p["id"]:p for p in posts}
-    if (len(variants) != rules.BALANCED_CARD_COUNT
+    if (len(variants) != card_count
             or any(pid not in by_id or len(values) != 1 or values[0]["variant_type"] != "card"
                    for pid, values in variants.items())):
-        raise ScheduleError("balanced day requires 30 unique eligible cards; HOLD")
+        raise ScheduleError("balanced day requires exact unique eligible cards; HOLD")
     cards = [by_id[pid] for pid in variants]
-    if sum(bool(p["author"]) for p in cards) != rules.BALANCED_PER_CATEGORY:
-        raise ScheduleError("balanced cards require 15 attributed and 15 original; HOLD")
+    if sum(bool(p["author"]) for p in cards) != card_count//2:
+        raise ScheduleError("balanced cards require equally attributed and original; HOLD")
     plain = []
     for attributed in (False,True):
         candidates = [p for p in posts if p["id"] not in variants and
                       bool(p["author"]) == attributed]
-        if len(candidates) < rules.BALANCED_PER_CATEGORY:
-            raise ScheduleError("insufficient unique standalone posts for 15/15 ratio; HOLD")
+        if len(candidates) < plain_per:
+            raise ScheduleError("insufficient unique standalone posts for equal ratio; HOLD")
         rng.shuffle(candidates)
-        plain.extend(candidates[:rules.BALANCED_PER_CATEGORY])
+        plain.extend(candidates[:plain_per])
     chosen = cards + plain
     rng.shuffle(chosen)
     return chosen, {pid: values[0] for pid, values in variants.items()}
@@ -284,7 +287,7 @@ def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commi
     posts = [p for p in catalog["posts"] if p["id"] not in used and p["status"] == "approved"
              and p["type"] == "text"]
     if rules.balanced_policy(profile):
-        posts, selected = _balanced_posts(posts, eligible_variants, due, rng)
+        posts, selected = _balanced_posts(posts, eligible_variants, due, rng, profile)
     else:
         posts = posts[:len(due)]
         due = due[:len(posts)]
