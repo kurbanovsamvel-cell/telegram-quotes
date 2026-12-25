@@ -45,7 +45,7 @@ class MediumTests(TestCase):
         self.assets[oid]=assets
         return rel.daily_ready(self.files,day,self.root,balanced_required=True)
 
-    def test_exact_v5_rollover_retains_v4_and_sends_through_mtproto(self):
+    def test_exact_v6_rollover_retains_v4_and_sends_through_mtproto(self):
         old=footer_tests.FooterRolloverTests.install(self,DAY2," Старый тестовый день.")
         plan=self.store.rotate(old,self.root,at=DAY2,run_id=uid()).state["journal"][-1]
         before=self.store._read().record
@@ -54,7 +54,7 @@ class MediumTests(TestCase):
         self.assertIsInstance(b,media.ApprovedCardMediumBundle)
         new=self.store.rotate(b,self.root,at=DAY3,run_id=uid()).state["journal"][-1]
         record=self.store._read().record
-        self.assertEqual(new["profile"],rt.footer_profile(rules.footer_tail(plan),card_medium=True))
+        self.assertEqual(new["profile"],rt.footer_profile(rules.footer_tail(plan),card_medium=True,short_footer=True))
         posts={p["id"]:p for p in b.catalog(self.root)["posts"]}
         self.assertEqual(Counter((a["variant_type"],bool(posts[a["post_id"]]["author"])) for a in new["assignments"]),
                          {("card",True):18,("card",False):18,("plain",True):12,("plain",False):12})
@@ -73,6 +73,8 @@ class MediumTests(TestCase):
             with mt.MTProtoPublisher(backend=f) as client:
                 self.assertEqual(gh.day_tick(self.store,b,self.root,clock=lambda:at,client=client,run_id=uid()).status,"confirmed")
             self.assertEqual(f.sends[0].payload_digest,a["payload_digest"])
+            if a["cta_planned"]:
+                self.assertTrue(f.sends[0].text.endswith("Ссылка на канал | Сайт автора"))
         self.assertEqual(self.store._read().record["last_message_id"],125)
         self.assertEqual(self.store._read().record["events"][0]["assignments"],new["assignments"])
 

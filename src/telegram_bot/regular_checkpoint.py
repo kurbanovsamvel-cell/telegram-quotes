@@ -147,7 +147,7 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     require(type(footer_enabled) is bool and (not (heavy or medium) or footer_enabled))
     if balanced and footer_enabled:
         carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
-        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium)
+        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium,short_footer=medium)
     else:
         # Legacy profile is retained for isolated verification of old plans.
         # The live path always uses the default footer-enabled behavior.

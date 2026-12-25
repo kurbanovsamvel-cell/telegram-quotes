@@ -81,6 +81,8 @@ class PublisherService:
                 pinned_slot=next(s for s in snapshot.state["plan_slots"] if s["slot_id"]==slot_id)
                 if schedule_rules.footer_policy(pinned_slot["profile"]):
                     options["footer_mode"]=True
+                    if schedule_rules.short_footer_policy(pinned_slot["profile"]):
+                        options["short_footer"]=True
             prepared = self._client.prepare(catalog, repo_root, post_id=post_id,
                                             cta_planned=cta_planned,**options)
             # Fresh UTC read after all payload/bytes preparation, immediately

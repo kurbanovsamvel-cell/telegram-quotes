@@ -23,6 +23,8 @@ FOOTER_LINKS = (
     ("Сайт автора канала", "https://gestalt-online.ru/"),
 )
 FOOTER_TEXT = " | ".join(label for label, _ in FOOTER_LINKS)
+SHORT_FOOTER_LINKS = (FOOTER_LINKS[0], ("Сайт автора", FOOTER_LINKS[1][1]))
+SHORT_FOOTER_TEXT = " | ".join(label for label, _ in SHORT_FOOTER_LINKS)
 _LINK = re.compile(r"(?:https?://|www\.|(?:t|telegram)\.me/|tg://)", re.I)
 _TOKEN = re.compile(r"[1-9][0-9]{0,19}:[A-Za-z0-9_-]{20,128}", re.ASCII)
 _USERNAME = re.compile(r"@[A-Za-z][A-Za-z0-9_]{4,31}", re.ASCII)
@@ -173,7 +175,7 @@ class Publication:
         return "Publication(<redacted>)"
 
 
-def _footer_payload(kind, text):
+def _footer_payload(kind, text, *, short_footer=False):
     """Telegram text_link entities use UTF-16 code-unit offsets.
 
     Preserve raw quote text literally (no HTML or Markdown parser). An image
@@ -181,23 +183,26 @@ def _footer_payload(kind, text):
     """
     if kind not in ("text","photo") or kind=="photo" and text:
         raise ClientError("invalid footer payload")
-    if FOOTER_TEXT in text:
+    if FOOTER_TEXT in text or (short_footer and SHORT_FOOTER_TEXT in text):
         raise ClientError("duplicate footer text")
     prefix=text+"\n\n" if kind=="text" else ""
     offset=content.utf16_units(prefix)
     entities=[]
-    for label,url in FOOTER_LINKS:
+    links=SHORT_FOOTER_LINKS if short_footer else FOOTER_LINKS
+    footer=SHORT_FOOTER_TEXT if short_footer else FOOTER_TEXT
+    for label,url in links:
         length=content.utf16_units(label)
         entities.append({"type":"text_link","offset":offset,"length":length,"url":url})
         offset+=length+content.utf16_units(" | ")
-    return prefix+FOOTER_TEXT,tuple(entities)
+    return prefix+footer,tuple(entities)
 
 
 def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
-                        cta_planned: bool, footer_mode: bool=False) -> Publication:
+                        cta_planned: bool, footer_mode: bool=False, short_footer: bool=False) -> Publication:
     """Pure local payload preflight: no client, secrets, or transport needed."""
     try:
-        if type(cta_planned) is not bool or type(footer_mode) is not bool:
+        if (type(cta_planned) is not bool or type(footer_mode) is not bool
+                or type(short_footer) is not bool or (short_footer and not footer_mode)):
             raise ClientError("CTA requires an explicit plan decision")
         content.validate_catalog(catalog, repo_root)
         post = next((p for p in catalog["posts"]
@@ -212,7 +217,7 @@ def prepare_publication(catalog: dict, repo_root: Path, *, post_id: str,
         entities=()
         disable_preview=False
         if footer_mode and cta_planned:
-            text,entities=_footer_payload(kind,text)
+            text,entities=_footer_payload(kind,text,short_footer=short_footer)
             disable_preview=kind=="text"
             if content.utf16_units(text)>limit:
                 raise ClientError("exact footer exceeds payload limit")
@@ -262,11 +267,11 @@ class TelegramClient:
         return "TelegramClient(<redacted>)"
 
     def prepare(self, catalog: dict, repo_root: Path, *, post_id: str,
-                cta_planned: bool, footer_mode: bool=False) -> PreparedPost:
+                cta_planned: bool, footer_mode: bool=False, short_footer: bool=False) -> PreparedPost:
         """Prepare exact immutable request body before reservation; no transport."""
         try:
             publication = prepare_publication(catalog, repo_root, post_id=post_id,
-                                              cta_planned=cta_planned,footer_mode=footer_mode)
+                                              cta_planned=cta_planned,footer_mode=footer_mode,short_footer=short_footer)
             if publication.kind == "text":
                 content_type = "application/json"
                 payload={"chat_id":self._target,"text":publication.text}
