@@ -12,6 +12,10 @@ HOURLY_POLICY = "msk-day-night-v1"
 BALANCED_HOURLY_POLICY = "msk-day-night-balanced-30-v2"
 FOOTER_HOURLY_POLICY = "msk-day-night-balanced-30-footer-v3"
 HEAVY_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-48-footer-v4"
+MEDIUM_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-footer-v5"
+MEDIUM_CARD_COUNT = 36
+MEDIUM_PLAIN_COUNT = 24
+MEDIUM_START_DAY = "2026-12-26"
 HEAVY_CARD_COUNT = 48
 HEAVY_PLAIN_COUNT = 12
 HEAVY_START_DAY = "2026-12-25"
@@ -37,27 +41,31 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
 
 
 def footer_policy(profile):
-    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
 
 
 def heavy_policy(profile):
     return profile.get("hourly_policy")==HEAVY_FOOTER_HOURLY_POLICY
 
 
+def medium_policy(profile):
+    return profile.get("hourly_policy")==MEDIUM_FOOTER_HOURLY_POLICY
+
+
 def balanced_cards(profile):
-    return HEAVY_CARD_COUNT if heavy_policy(profile) else BALANCED_CARD_COUNT
+    return MEDIUM_CARD_COUNT if medium_policy(profile) else HEAVY_CARD_COUNT if heavy_policy(profile) else BALANCED_CARD_COUNT
 
 
 def balanced_plain(profile):
-    return HEAVY_PLAIN_COUNT if heavy_policy(profile) else BALANCED_PLAIN_COUNT
+    return MEDIUM_PLAIN_COUNT if medium_policy(profile) else HEAVY_PLAIN_COUNT if heavy_policy(profile) else BALANCED_PLAIN_COUNT
 
 
 def footer_flags(profile, seed, count):
