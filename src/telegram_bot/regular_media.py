@@ -102,6 +102,16 @@ class ApprovedCardHeavyBundle(ApprovedCardBundle):
         return super().catalog(root)
 
 
+@dataclass(frozen=True)
+class ApprovedCardMediumBundle(ApprovedCardBundle):
+    """Format-5 approved pack: 36 public pictures, no public video."""
+    card_count=rules.MEDIUM_CARD_COUNT
+
+    def catalog(self, root):
+        require(self.day>=rules.MEDIUM_START_DAY,"card-medium approval not yet effective")
+        return super().catalog(root)
+
+
 def variant_list(bundle, root):
     return bundle.variants(root) if isinstance(bundle, ApprovedMediaBundle) else []
 

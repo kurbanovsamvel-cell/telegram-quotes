@@ -273,6 +273,8 @@ def _apply_schedule_day(state, event, at, cycle_id):
             "date": event["date"], "profile": copy.deepcopy(profile)})
 
     if rules.balanced_policy(profile):
+        if rules.medium_policy(profile) and event["date"]<rules.MEDIUM_START_DAY:
+            _fail("card-medium policy not yet effective")
         if rules.heavy_policy(profile) and event["date"]<rules.HEAVY_START_DAY:
             _fail("card-heavy policy not yet effective")
         # The immutable distribution is part of the v2 profile contract, not

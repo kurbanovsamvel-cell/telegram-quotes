@@ -168,10 +168,11 @@ def validate_approval(a):
     if a["format"]==1:
         require(set(a)==common and a["text_only"] is True)
     else:
-        require(a["format"] in (2,3,4) and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
+        require(a["format"] in (2,3,4,5) and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
         cp.state._sha(a["variants_sha256"],cp.state.HEX64)
     cp._date(a["day"]);cp.state._sha(a["csv_sha256"],cp.state.HEX64)
     require(a["format"]!=4 or a["day"]>=cp.rules.HEAVY_START_DAY)
+    require(a["format"]!=5 or a["day"]>=cp.rules.MEDIUM_START_DAY)
 
 def _bundle_at(files,oid,day,root):
     raw=files.blob(oid,CSV)
@@ -181,7 +182,7 @@ def _bundle_at(files,oid,day,root):
     if approval["format"]==1:
         bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
     else:
-        kind={2:media.ApprovedMediaBundle,3:media.ApprovedCardBundle,4:media.ApprovedCardHeavyBundle}[approval["format"]]
+        kind={2:media.ApprovedMediaBundle,3:media.ApprovedCardBundle,4:media.ApprovedCardHeavyBundle,5:media.ApprovedCardMediumBundle}[approval["format"]]
         bundle=kind(day,oid,approval["csv_sha256"],raw,
             approval["variants_sha256"],files.blob(oid,media.VARIANTS))
         bundle.variants(root)
@@ -316,7 +317,7 @@ def make_approval(bundle,root,*,owner_approved):
     a={"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,"approved":True,"text_only":True}
     if isinstance(bundle,media.ApprovedMediaBundle):
         bundle.variants(root)
-        a.update(format=4 if isinstance(bundle,media.ApprovedCardHeavyBundle) else 3 if isinstance(bundle,media.ApprovedCardBundle) else 2,
+        a.update(format=5 if isinstance(bundle,media.ApprovedCardMediumBundle) else 4 if isinstance(bundle,media.ApprovedCardHeavyBundle) else 3 if isinstance(bundle,media.ApprovedCardBundle) else 2,
                  text_only=False,variants_sha256=bundle.variants_sha256)
     validate_approval(a)
     return journal._encode(a)
