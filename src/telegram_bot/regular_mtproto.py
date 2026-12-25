@@ -173,9 +173,9 @@ class MTProtoPublisher:
     def __exit__(self, *_):
         self._close()
 
-    def prepare(self, catalog, repo_root: Path, *, post_id, cta_planned, footer_mode=False):
+    def prepare(self, catalog, repo_root: Path, *, post_id, cta_planned, footer_mode=False, short_footer=False):
         publication = prepare_publication(catalog, repo_root, post_id=post_id,
-                                          cta_planned=cta_planned, footer_mode=footer_mode)
+                                          cta_planned=cta_planned, footer_mode=footer_mode, short_footer=short_footer)
         # TASK-037's live evidence covers texts and photos. The current profiles
         # have no public video slots; fail before reservation for other kinds.
         if publication.kind not in {"text", "photo"}:

@@ -120,13 +120,13 @@ def _materialize(post, variant, *, legacy_caption=False):
 
 
 def _assignment(post, variant, root, *, content_commit, cta, slot_id, due,
-                legacy_caption=False, footer_mode=False):
+                legacy_caption=False, footer_mode=False, short_footer=False):
     effective, kind, variant_id, variant_digest = _materialize(post, variant,
                                                              legacy_caption=legacy_caption)
     if variant is not None and not legacy_caption and not footer_mode:
         cta = False
     prepared = prepare_publication(effective, root, post_id=post["id"], cta_planned=cta,
-                                   footer_mode=footer_mode)
+                                   footer_mode=footer_mode,short_footer=short_footer)
     if variant is not None and prepared.media_sha256 != variant["media_sha256"]:
         raise ScheduleError("media bytes do not match approved variant hash")
     return {
@@ -315,7 +315,7 @@ def build_day_plan(current, catalog, variants, repo_root: Path, *, content_commi
         slot_id = str(uuid5(UUID(current["cycle_id"]), "TASK-004/" + _ts(planned_at)))
         assignments.append(_assignment(post, selected.get(post["id"]), repo_root,
                                        content_commit=content_commit, cta=cta,
-                                       slot_id=slot_id, due=planned_at,footer_mode=footer_mode))
+                                       slot_id=slot_id, due=planned_at,footer_mode=footer_mode,short_footer=rules.short_footer_policy(profile)))
     return state.schedule_day(current, date=day, profile=profile, seed=seed,
                               assignments=assignments, at=_ts(at), run_id=run_id)
 
@@ -339,7 +339,7 @@ def _verify_assignment(slot, catalog, variants, repo_root, content_commit):
     due = rules.parse_at(slot["planned_at"])
     footer_mode=rules.footer_policy(slot["profile"])
     args = dict(content_commit=content_commit, cta=assignment["cta_planned"],
-                slot_id=slot["slot_id"], due=due,footer_mode=footer_mode)
+                slot_id=slot["slot_id"], due=due,footer_mode=footer_mode,short_footer=rules.short_footer_policy(slot["profile"]))
     actual = _assignment(post, variant, repo_root, **args)
     if actual == assignment:
         return _materialize(post, variant)[0]

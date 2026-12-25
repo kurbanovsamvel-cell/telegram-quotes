@@ -13,6 +13,7 @@ BALANCED_HOURLY_POLICY = "msk-day-night-balanced-30-v2"
 FOOTER_HOURLY_POLICY = "msk-day-night-balanced-30-footer-v3"
 HEAVY_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-48-footer-v4"
 MEDIUM_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-footer-v5"
+SHORT_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-short-footer-v6"
 MEDIUM_CARD_COUNT = 36
 MEDIUM_PLAIN_COUNT = 24
 MEDIUM_START_DAY = "2026-12-26"
@@ -41,15 +42,15 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
 
 
 def footer_policy(profile):
-    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
 
 
 def heavy_policy(profile):
@@ -57,7 +58,11 @@ def heavy_policy(profile):
 
 
 def medium_policy(profile):
-    return profile.get("hourly_policy")==MEDIUM_FOOTER_HOURLY_POLICY
+    return profile.get("hourly_policy") in (MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
+
+
+def short_footer_policy(profile):
+    return profile.get("hourly_policy")==SHORT_FOOTER_HOURLY_POLICY
 
 
 def balanced_cards(profile):
