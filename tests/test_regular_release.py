@@ -111,7 +111,7 @@ class GuardTests(TestCase):
                 live.guard({**e,key:bad},SHA)
     def test_manual_tick_and_limited_successor(self):
         s=(ROOT/".github/workflows/post-regular.yml").read_text()
-        self.assertIn("cron: '7 * * * *'",s)
+        self.assertIn("cron: '7 5-19 * * *'",s)
         self.assertIn("inputs.mode == 'tick'",s)
         self.assertIn("inputs.confirmation == 'RUN REGULAR TICK'",s)
         self.assertIn("github.triggering_actor == 'kurbanovsamvel-cell'",s)

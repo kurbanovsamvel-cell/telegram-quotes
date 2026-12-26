@@ -142,13 +142,16 @@ def balanced_profile():
     return p
 
 
-def footer_profile(carry,*,card_heavy=False,card_medium=False,short_footer=False):
+def footer_profile(carry,*,card_heavy=False,card_medium=False,short_footer=False,card_quiet=False):
     """New immutable footer-bearing profile; legacy v1/v2 remain distinct."""
     p=balanced_profile()
     check(type(card_heavy) is bool and type(card_medium) is bool and type(short_footer) is bool
-          and not (card_heavy and card_medium) and (not short_footer or card_medium))
-    p.update(hourly_policy=rules.SHORT_FOOTER_HOURLY_POLICY if short_footer else rules.MEDIUM_FOOTER_HOURLY_POLICY if card_medium else rules.HEAVY_FOOTER_HOURLY_POLICY if card_heavy else rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
-    if card_medium:
+          and type(card_quiet) is bool and sum((card_heavy,card_medium,card_quiet))<=1
+          and (not short_footer or card_medium or card_quiet))
+    p.update(hourly_policy=rules.QUIET_HOURLY_POLICY if card_quiet else rules.SHORT_FOOTER_HOURLY_POLICY if short_footer else rules.MEDIUM_FOOTER_HOURLY_POLICY if card_medium else rules.HEAVY_FOOTER_HOURLY_POLICY if card_heavy else rules.FOOTER_HOURLY_POLICY,footer_carry=carry)
+    if card_quiet:
+        p.update(max_branded_cards_per_day=rules.QUIET_CARD_COUNT, allowed_hours=list(rules.QUIET_HOURS), daily_limit=20,max_per_hour=2)
+    elif card_medium:
         p["max_branded_cards_per_day"]=rules.MEDIUM_CARD_COUNT
     elif card_heavy:
         p["max_branded_cards_per_day"]=rules.HEAVY_CARD_COUNT
@@ -196,7 +199,7 @@ def _check_regular_history(current):
         if action == "schedule_day":
             p=e["profile"]; footer=rules.footer_policy(p)
             check(e["date"] > start_day and
-                  (p==footer_profile(p["footer_carry"],card_heavy=rules.heavy_policy(p),card_medium=rules.medium_policy(p),short_footer=rules.short_footer_policy(p)) if footer else
+                  (p==footer_profile(p["footer_carry"],card_heavy=rules.heavy_policy(p),card_medium=rules.medium_policy(p),short_footer=rules.short_footer_policy(p),card_quiet=rules.quiet_policy(p)) if footer else
                    p in (profile(), media_profile(), day_night_profile(), day_night_profile(media_enabled=True), balanced_profile())))
             text_only=p in (profile(),day_night_profile())
             for a in e["assignments"]:

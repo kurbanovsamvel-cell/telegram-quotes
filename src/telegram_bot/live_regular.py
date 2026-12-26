@@ -153,6 +153,8 @@ def main():
         root=Path(__file__).resolve().parents[2]
         checkout=subprocess.run(["git","rev-parse","HEAD"],cwd=root,check=True,capture_output=True,text=True,timeout=5).stdout.strip()
         stage="RELEASE_GUARD";mode,start,updated=guard(os.environ,checkout)
+        if mode=="tick" and rules.live_quiet(datetime.now(timezone.utc)):
+            print("IDLE: Moscow night quiet window.");return 3 if os.environ.get("REG_SESSION_KIND") in {"schedule","session","continue"} else 0
         token=os.environ.get("GH_TOKEN","")
         executor=gh.RegularGraphQLExecutor(token=token,factory=http.client.HTTPSConnection,live_release=True).execute
         stage="PREFLIGHT";preflight(checkout,mode,updated,lambda p:get(p,token))
@@ -218,7 +220,7 @@ def main():
                 TelegramHttpsTransport(factory=http.client.HTTPSConnection,live_release=True,regular_photo_timeout=True))))
         with context as client:
             stage="TICK";run_id=str(uuid4())
-            result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id)
+            result=gh.day_tick(store,bundle,root,clock=now,client=client,run_id=run_id,live_quiet=True)
         if result.status=="confirmed":
             print("CONFIRMED: regular publication, message_id =",result.outcome.message_id);return 0
         if result.status in {"idle","deferred"}:

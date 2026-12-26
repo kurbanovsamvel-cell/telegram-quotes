@@ -43,10 +43,11 @@ class PublisherService:
     scheduling and live permission gates (not provided by this prototype).
     """
     def __init__(self, *, store: StateStore, client: TelegramClient,
-                 clock: Callable[[], datetime]):
+                 clock: Callable[[], datetime],live_quiet=False):
         self._store = store
         self._client = client
         self._clock = clock
+        self._live_quiet=live_quiet
 
     def _now(self):
         value = self._clock()
@@ -88,6 +89,10 @@ class PublisherService:
             # Fresh UTC read after all payload/bytes preparation, immediately
             # before building candidate and attempting CAS.
             current_time = self._now()
+            if self._live_quiet:
+                from . import schedule_rules
+                if schedule_rules.live_quiet(current_time):
+                    raise PublishError("night quiet window")
             for event in snapshot.state["journal"]:
                 if event["action"] == "reject" and event["reason"] == "rate_limited":
                     deadline = datetime.fromisoformat(event["retry_after"][:-1] + "+00:00")
@@ -127,6 +132,8 @@ class PublisherService:
                 # leave the durable reservation for manual reconciliation.
                 from . import schedule_rules
                 after_cas = self._now()
+                if self._live_quiet and schedule_rules.live_quiet(after_cas):
+                    raise PublishError("night quiet window")
                 scheduled_slot = next(s for s in snapshot.state["plan_slots"]
                                       if s["slot_id"] == slot_id)
                 schedule_rules.reservation_allowed(snapshot.state, scheduled_slot, after_cas)

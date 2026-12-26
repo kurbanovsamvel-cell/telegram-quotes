@@ -1,7 +1,7 @@
 name: Regular text publisher
 on:
   schedule:
-    - cron: '7 * * * *'
+    - cron: '7 5-19 * * *'
   workflow_dispatch:
     inputs:
       mode:

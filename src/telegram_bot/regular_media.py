@@ -112,6 +112,15 @@ class ApprovedCardMediumBundle(ApprovedCardBundle):
         return super().catalog(root)
 
 
+@dataclass(frozen=True)
+class ApprovedCardQuietBundle(ApprovedCardBundle):
+    """Format-6: 8 cards, 12 standalone posts; no video."""
+    card_count=rules.QUIET_CARD_COUNT
+
+    def catalog(self, root):
+        require(self.day>=rules.QUIET_START_DAY,"quiet approval not yet effective")
+        return super().catalog(root)
+
 def variant_list(bundle, root):
     return bundle.variants(root) if isinstance(bundle, ApprovedMediaBundle) else []
 
