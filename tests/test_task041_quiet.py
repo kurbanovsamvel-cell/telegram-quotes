@@ -30,7 +30,9 @@ class QuietIntegration(TestCase):
         self.assertEqual(tick.tick(old.catalog(self.root),old.variants(self.root),self.root,content_commit=old.commit,run_id=uid()).status,"idle")
         self.assertEqual(self.store._read().record,oldrecord)
         # 08:07 Moscow recurring cron fallback; the actual first tick may be a little later.
-        b=self.install_medium(DAY4," New quiet day.",media.ApprovedCardQuietBundle,4)
+        self.assertIsNone(self.install_medium(DAY4," New quiet day.",media.ApprovedCardQuietBundle,4))
+        # TASK-042 changes new-day admission, not decoding/rotation of historical v7.
+        b=rel.daily_ready(self.files,rules.local_day(DAY4),self.root)
         start=DAY4+timedelta(hours=8,minutes=7)
         plan=self.store.rotate(b,self.root,at=start,run_id=uid()).state["journal"][-1]
         record=self.store._read().record
@@ -55,7 +57,8 @@ class QuietIntegration(TestCase):
         self.assertIsInstance(rel.daily_ready(self.files,rules.local_day(DAY4),self.root),media.ApprovedCardMediumBundle)
         with self.assertRaises(Exception): self.install_medium(DAY3," Too early.",media.ApprovedCardQuietBundle,4)
         with self.assertRaises(Exception): self.install_medium(DAY4," Wrong count.",media.ApprovedCardQuietBundle,5)
-        self.assertIsInstance(self.install_medium(DAY4," Valid.",media.ApprovedCardQuietBundle,4),media.ApprovedCardQuietBundle)
+        self.assertIsNone(self.install_medium(DAY4," Valid.",media.ApprovedCardQuietBundle,4))
+        self.assertIsInstance(rel.daily_ready(self.files,rules.local_day(DAY4),self.root),media.ApprovedCardQuietBundle)
 
 class QuietSchedule(TestCase):
     def test_1000_seeds_exact_daytime(self):

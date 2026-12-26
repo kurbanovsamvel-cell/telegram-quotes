@@ -132,6 +132,11 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     prior={k:read_index(record,k,read_blob(index_path(k))) for k in sorted(keys)}
     used=set().union(*prior.values())
     posts=[p for p in catalog["posts"] if p["id"] not in used and rt.text_key(p["text"]) not in excluded]
+    themed=isinstance(bundle,media.ApprovedCardThemedBundle)
+    if themed:
+        selected_ids={row["post_id"] for row in bundle.selection(root)}
+        posts=[p for p in posts if p["id"] in selected_ids]
+        require({p["id"] for p in posts}==selected_ids)
     seed=rt.bundle_seed(bundle)
     random.Random(seed).shuffle(posts)
     base=state.initial_state(record["pilot"][0]["cycle_id"])
@@ -148,7 +153,7 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     require(type(footer_enabled) is bool and (not (heavy or medium or quiet) or footer_enabled))
     if balanced and footer_enabled:
         carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
-        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium,short_footer=medium or quiet,card_quiet=quiet)
+        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium,short_footer=medium or quiet,card_quiet=quiet and not themed,card_themed=themed)
     else:
         # Legacy profile is retained for isolated verification of old plans.
         # The live path always uses the default footer-enabled behavior.
@@ -193,15 +198,18 @@ def check_bundle(record,bundle,root):
         require(rules.heavy_policy(profile)==isinstance(bundle,media.ApprovedCardHeavyBundle))
         require(rules.medium_policy(profile)==isinstance(bundle,media.ApprovedCardMediumBundle))
         require(rules.quiet_policy(profile)==isinstance(bundle,media.ApprovedCardQuietBundle))
+        require(rules.themed_policy(profile)==isinstance(bundle,media.ApprovedCardThemedBundle))
         posts={p["id"]:p for p in catalog["posts"]}
         cards={v["post_id"] for v in bundle.variants(root)}
         assignments=record["events"][0]["assignments"]
+        if rules.themed_policy(profile):
+            require({a["post_id"] for a in assignments}=={row["post_id"] for row in bundle.selection(root)})
         for kind in ("plain","card"):
             group=[a for a in assignments if a["variant_type"]==kind]
             count=rules.balanced_cards(profile) if kind=="card" else rules.balanced_plain(profile)
             require(len(group)==count)
             require(all(a["post_id"] in posts and (a["post_id"] in cards)==(kind=="card") for a in group))
-            require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==count//2)
+            require(sum(bool(posts[a["post_id"]]["author"]) for a in group)==(1 if rules.themed_policy(profile) else count//2))
     return catalog
 
 def append(record,candidate,*,owner_reconciliation=False):

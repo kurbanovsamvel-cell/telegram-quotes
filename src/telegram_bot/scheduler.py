@@ -249,6 +249,15 @@ def _balanced_posts(posts, variants, due, rng, profile=None):
                    for pid, values in variants.items())):
         raise ScheduleError("balanced day requires exact unique eligible cards; HOLD")
     cards = [by_id[pid] for pid in variants]
+    if rules.themed_policy(profile):
+        plain=[p for p in posts if p["id"] not in variants]
+        if (len(plain)!=rules.balanced_plain(profile) or
+                sum(bool(p["author"]) for p in cards)!=1 or
+                sum(bool(p["author"]) for p in plain)!=1):
+            raise ScheduleError("themed approved exact selection unavailable; HOLD")
+        chosen=cards+plain
+        rng.shuffle(chosen)
+        return chosen,{pid: values[0] for pid,values in variants.items()}
     if sum(bool(p["author"]) for p in cards) != card_count//2:
         raise ScheduleError("balanced cards require equally attributed and original; HOLD")
     plain = []

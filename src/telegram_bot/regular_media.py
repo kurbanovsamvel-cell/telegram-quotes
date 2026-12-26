@@ -121,6 +121,61 @@ class ApprovedCardQuietBundle(ApprovedCardBundle):
         require(self.day>=rules.QUIET_START_DAY,"quiet approval not yet effective")
         return super().catalog(root)
 
+SELECTION = "selection.json"
+MAX_SELECTION = 16384
+
+@dataclass(frozen=True)
+class ApprovedCardThemedBundle(ApprovedCardQuietBundle):
+    """Format-7: editorially approved fixed selection, randomly ordered."""
+    selection_sha256: str
+    selection_raw: bytes
+
+    def catalog(self, root):
+        require(self.day>=rules.THEMED_START_DAY)
+        return self._catalog(root, attributed_counts=(2,),post_count=20)
+
+    def variants(self, root):
+        catalog=self.catalog(root)
+        values=self._validated_variants(root,max_count=self.card_count,
+                                        caps=(("card",self.card_count),("video",0)),catalog=catalog)
+        require(len(values)==self.card_count and len({v["media_sha256"] for v in values})==self.card_count)
+        self._selection(catalog,values)
+        return values
+
+    def selection(self, root):
+        catalog=self.catalog(root)
+        values=self._validated_variants(root,max_count=self.card_count,
+                                        caps=(("card",self.card_count),("video",0)),catalog=catalog)
+        require(len(values)==self.card_count and len({v["media_sha256"] for v in values})==self.card_count)
+        return self._selection(catalog,values)
+
+    def _selection(self,catalog,variants):
+        from collections import Counter
+        require(type(self.selection_raw) is bytes and 0<len(self.selection_raw)<=MAX_SELECTION)
+        require(rt.digest(self.selection_raw)==self.selection_sha256)
+        rows=journal._decode(self.selection_raw,MAX_SELECTION)
+        require(type(rows) is list and len(rows)==20)
+        posts={p["id"]:p for p in catalog["posts"]}
+        ids=set()
+        for row in rows:
+            require(type(row) is dict and set(row)=={"post_id","theme","humor"})
+            pid=row["post_id"]
+            require(type(pid) is str and pid in posts and pid not in ids)
+            require(type(row["theme"]) is str and row["theme"] in ("gestalt","motivation","deep"))
+            require(type(row["humor"]) is bool)
+            require(not any(tag.casefold() in posts[pid]["text"].casefold()
+                      for tag in ("#МинутаДляСебя","#ЗаметкиПсихолога","#МыслиСамвела")))
+            ids.add(pid)
+        require(Counter(row["theme"] for row in rows)=={"gestalt":10,"motivation":6,"deep":4})
+        cards={v["post_id"] for v in variants}
+        require(ids==set(posts) and cards<=ids)
+        for group,count,humor in ((cards,8,4),(ids-cards,12,6)):
+            require(len(group)==count)
+            require(sum(bool(posts[pid]["author"]) for pid in group)==1)
+            require(sum(row["humor"] for row in rows if row["post_id"] in group)==humor)
+        return rows
+
+
 def variant_list(bundle, root):
     return bundle.variants(root) if isinstance(bundle, ApprovedMediaBundle) else []
 
