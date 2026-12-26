@@ -15,6 +15,8 @@ HEAVY_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-48-footer-v4"
 MEDIUM_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-footer-v5"
 SHORT_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-short-footer-v6"
 QUIET_HOURLY_POLICY = "msk-day-quiet-balanced-8-short-footer-v7"
+THEMED_HOURLY_POLICY = "msk-day-quiet-themed-8-short-footer-v8"
+THEMED_START_DAY = "2026-12-27"
 QUIET_CARD_COUNT = 8
 QUIET_PLAIN_COUNT = 12
 QUIET_START_DAY = "2026-12-27"
@@ -47,15 +49,15 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY, THEMED_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY, THEMED_HOURLY_POLICY)
 
 
 def footer_policy(profile):
-    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY, THEMED_HOURLY_POLICY)
 
 
 def heavy_policy(profile):
@@ -67,7 +69,10 @@ def medium_policy(profile):
 
 
 def quiet_policy(profile):
-    return profile.get("hourly_policy")==QUIET_HOURLY_POLICY
+    return profile.get("hourly_policy") in (QUIET_HOURLY_POLICY, THEMED_HOURLY_POLICY)
+
+def themed_policy(profile):
+    return profile.get("hourly_policy")==THEMED_HOURLY_POLICY
 
 def live_quiet(at):
     """Night silence begins 26 Dec 23 Moscow time, independent of stored plan."""
@@ -86,7 +91,7 @@ def live_quiet_reservation(at):
                               and local.hour==22 and local.minute>=55)
 
 def short_footer_policy(profile):
-    return profile.get("hourly_policy") in (SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY, THEMED_HOURLY_POLICY)
 
 
 def balanced_cards(profile):

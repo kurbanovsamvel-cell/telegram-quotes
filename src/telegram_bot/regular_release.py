@@ -68,7 +68,7 @@ def daily_ready(files,day,root,*,balanced_required=False):
     require(a["day"]<=day)
     if a["day"]<day:
         return None
-    if balanced_required and day>=BALANCED_START_DAY and a["format"]!=(6 if day>=cp.rules.QUIET_START_DAY else 5 if day>=cp.rules.MEDIUM_START_DAY else 4 if day>=cp.rules.HEAVY_START_DAY else 3):
+    if balanced_required and day>=BALANCED_START_DAY and a["format"]!=(7 if day>=cp.rules.THEMED_START_DAY else 6 if day>=cp.rules.QUIET_START_DAY else 5 if day>=cp.rules.MEDIUM_START_DAY else 4 if day>=cp.rules.HEAVY_START_DAY else 3):
         # Legacy manifests remain read-compatible for immutable prior plans,
         # but are not an approval of the user’s current date-specific picture/text policy.
         return None
