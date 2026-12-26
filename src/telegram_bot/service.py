@@ -91,7 +91,7 @@ class PublisherService:
             current_time = self._now()
             if self._live_quiet:
                 from . import schedule_rules
-                if schedule_rules.live_quiet(current_time):
+                if schedule_rules.live_quiet_reservation(current_time):
                     raise PublishError("night quiet window")
             for event in snapshot.state["journal"]:
                 if event["action"] == "reject" and event["reason"] == "rate_limited":

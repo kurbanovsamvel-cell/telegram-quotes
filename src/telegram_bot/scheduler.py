@@ -440,6 +440,8 @@ class Scheduler:
                 rules.reservation_allowed(snapshot.state, newest, now)
             except ScheduleError:
                 return TickResult("deferred")
+            if self._live_quiet and rules.live_quiet_reservation(_utc(self._clock())):
+                return TickResult("deferred")
             effective = _verify_assignment(newest, catalog, variants, repo_root, content_commit)
             a = newest["assignment"]
             service = PublisherService(store=self._store, client=self._client, clock=self._clock,live_quiet=self._live_quiet)

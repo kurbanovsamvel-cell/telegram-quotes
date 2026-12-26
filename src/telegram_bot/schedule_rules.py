@@ -75,6 +75,16 @@ def live_quiet(at):
     day=local.date().isoformat()
     return (day=="2026-12-26" and local.hour==23) or (day>=QUIET_START_DAY and local.hour not in QUIET_HOURS)
 
+def live_quiet_reservation(at):
+    """Practical pre-CAS margin ahead of the strict 120s send cutoff.
+
+    Multiple bounded GitHub requests do not have a combined deadline;
+    a very slow CAS still fails closed before transport.
+    """
+    local=at.astimezone(MSK)
+    return live_quiet(at) or (local.date().isoformat()>="2026-12-26"
+                              and local.hour==22 and local.minute>=55)
+
 def short_footer_policy(profile):
     return profile.get("hourly_policy") in (SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
 

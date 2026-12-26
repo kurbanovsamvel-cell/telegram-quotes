@@ -67,6 +67,7 @@ class QuietSchedule(TestCase):
             counts=Counter(rules.local_hour(d)[1] for d in slots)
             self.assertEqual(set(counts),set(range(8,23)))
             self.assertEqual(Counter(counts.values()),{1:10,2:5})
+            self.assertLessEqual(max(d.astimezone(rules.MSK).minute for d in slots if d.astimezone(rules.MSK).hour==22),50)
             self.assertTrue(all(b-a>=timedelta(minutes=12) for a,b in zip(slots,slots[1:])))
         with self.assertRaises(rules.ScheduleError):
             scheduler._day_slots(current,p,DAY4+timedelta(hours=9),Random(0))
@@ -130,6 +131,8 @@ class QuietSchedule(TestCase):
               "planned_at":due.isoformat().replace("+00:00","Z"),"date":rules.local_day(due),
               "assignment":{"variant_type":"card"}}
         current={"plan_slots":[],"journal":[],"last_confirmed_at":None}
+        self.assertFalse(rules.live_quiet_reservation(due+timedelta(minutes=4,seconds=59)))
+        self.assertTrue(rules.live_quiet_reservation(due+timedelta(minutes=5)))
         last=due+timedelta(minutes=7,seconds=59)
         rules.reservation_allowed(current,slot,last)
         self.assertLess(last+timedelta(seconds=max(mt.PHOTO_TIMEOUT,mt.TEXT_TIMEOUT)),DAY3+timedelta(hours=23))

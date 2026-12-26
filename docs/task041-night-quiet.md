@@ -17,7 +17,12 @@ history and prior manifests remain unchanged. Two unsent late slots are
 retired with the previous checkpoint on approved daily rollover (no reuse).
 Hourly session returns no night successor; cron fallback only 05–19 UTC
 at minute 7 (08–22 MSK). A delayed/manual night session cannot contact
-Telegram. At 08:07 the daily approval must be present; the first real
+Telegram. A live-only 22:55 pre-CAS buffer avoids starting new reservations
+close to the 22:58 strict transport cutoff. GitHub CAS has multiple bounded
+requests but no combined deadline: an extreme delay still fails closed
+with durable reservation for owner reconciliation. Pinned MTProto text/photo
+timeouts are 30/60s and the strict send cutoff leaves over 120s before 23:00.
+At 08:07 the daily approval must be present; the first real
 slot is planned after the actual startup. Cron delay and missing approval
 remain possible and must be monitored. No automatic catch-up. To prepare
 the explicitly approved daily pack use:
