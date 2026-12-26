@@ -144,10 +144,11 @@ def rollover(record,bundle,root,*,at,run_id,read_blob,footer_enabled=True):
     balanced=isinstance(bundle,media.ApprovedCardBundle)
     heavy=isinstance(bundle,media.ApprovedCardHeavyBundle)
     medium=isinstance(bundle,media.ApprovedCardMediumBundle)
-    require(type(footer_enabled) is bool and (not (heavy or medium) or footer_enabled))
+    quiet=isinstance(bundle,media.ApprovedCardQuietBundle)
+    require(type(footer_enabled) is bool and (not (heavy or medium or quiet) or footer_enabled))
     if balanced and footer_enabled:
         carry=rules.footer_tail(record["events"][0]) if record["events"] else 0
-        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium,short_footer=medium)
+        profile=rt.footer_profile(carry,card_heavy=heavy,card_medium=medium,short_footer=medium or quiet,card_quiet=quiet)
     else:
         # Legacy profile is retained for isolated verification of old plans.
         # The live path always uses the default footer-enabled behavior.
@@ -191,6 +192,7 @@ def check_bundle(record,bundle,root):
         profile=record["events"][0]["profile"]
         require(rules.heavy_policy(profile)==isinstance(bundle,media.ApprovedCardHeavyBundle))
         require(rules.medium_policy(profile)==isinstance(bundle,media.ApprovedCardMediumBundle))
+        require(rules.quiet_policy(profile)==isinstance(bundle,media.ApprovedCardQuietBundle))
         posts={p["id"]:p for p in catalog["posts"]}
         cards={v["post_id"] for v in bundle.variants(root)}
         assignments=record["events"][0]["assignments"]

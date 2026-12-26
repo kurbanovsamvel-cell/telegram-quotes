@@ -65,13 +65,14 @@ def prepare(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_app
         print("PASS: 100 texts, 15 verified PNG, 5 verified MP4; no network.")
         print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
 
-def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved, card_heavy=False, card_medium=False):
+def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, owner_approved, card_heavy=False, card_medium=False, card_quiet=False):
     """Format-3/4/5 public pack. Private videos are never read, copied or listed."""
     check=rt.check
-    check(type(card_heavy) is bool and type(card_medium) is bool and not (card_heavy and card_medium))
-    card_count=rules.MEDIUM_CARD_COUNT if card_medium else rules.HEAVY_CARD_COUNT if card_heavy else rules.BALANCED_CARD_COUNT
+    check(type(card_heavy) is bool and type(card_medium) is bool and type(card_quiet) is bool and sum((card_heavy,card_medium,card_quiet))<=1)
+    card_count=rules.QUIET_CARD_COUNT if card_quiet else rules.MEDIUM_CARD_COUNT if card_medium else rules.HEAVY_CARD_COUNT if card_heavy else rules.BALANCED_CARD_COUNT
     check(not card_heavy or day>=rules.HEAVY_START_DAY)
     check(not card_medium or day>=rules.MEDIUM_START_DAY)
+    check(not card_quiet or day>=rules.QUIET_START_DAY)
     check(owner_approved is True, "explicit owner approval required")
     check(hashlib.sha256(archive.read_bytes()).hexdigest()==archive_sha)
     raw=csv_path.read_bytes()
@@ -107,7 +108,7 @@ def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, 
                         rights_approved=True,editorial_approved=True,logo_approved=True,
                         audio_approved=False)
         encoded=j._encode(cards)
-        kind=media.ApprovedCardMediumBundle if card_medium else media.ApprovedCardHeavyBundle if card_heavy else media.ApprovedCardBundle
+        kind=media.ApprovedCardQuietBundle if card_quiet else media.ApprovedCardMediumBundle if card_medium else media.ApprovedCardHeavyBundle if card_heavy else media.ApprovedCardBundle
         bundle=kind(day,"a"*40,expected_sha,raw,rt.digest(encoded),encoded)
         bundle.materialize(stage,lambda *_:None)
         (stage/"quotes.csv").write_bytes(raw)
@@ -115,7 +116,7 @@ def prepare_balanced(archive, csv_path, out, *, day, expected_sha, archive_sha, 
         (stage/"approval.json").write_bytes(gh.make_approval(bundle,stage,owner_approved=True))
         check(not out.exists())
         stage.rename(out)
-    print(f"PASS: format {5 if card_medium else 4 if card_heavy else 3}, 100 texts (50/50), {card_count} verified PNG ({card_count//2}/{card_count//2}), zero public video; no network.")
+    print(f"PASS: format {6 if card_quiet else 5 if card_medium else 4 if card_heavy else 3}, 100 texts (50/50), {card_count} verified PNG ({card_count//2}/{card_count//2}), zero public video; no network.")
     print("approval",rt.digest((out/"approval.json").read_bytes()),"variants",bundle.variants_sha256)
 
 
@@ -129,6 +130,7 @@ if __name__=="__main__":
     group.add_argument("--balanced-cards",action="store_true",help="Format 3 public package: 30 PNG and no videos")
     group.add_argument("--card-heavy",action="store_true",help="Format 4 public package: 48 PNG and no videos, from Dec 25")
     group.add_argument("--card-medium",action="store_true",help="Format 5 public package: 36 PNG and no videos, from Dec 26")
+    group.add_argument("--card-quiet",action="store_true",help="Format 6: 8 PNG, 12 text slots, no video, from Dec 27")
     a=p.parse_args()
-    operation=prepare_balanced if a.balanced_cards or a.card_heavy or a.card_medium else prepare
-    operation(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved,**({"card_medium":True} if a.card_medium else {"card_heavy":True} if a.card_heavy else {}))
+    operation=prepare_balanced if a.balanced_cards or a.card_heavy or a.card_medium or a.card_quiet else prepare
+    operation(a.archive,a.csv,a.out,day=a.day,expected_sha=a.csv_sha256,archive_sha=a.archive_sha256,owner_approved=a.owner_approved,**({"card_quiet":True} if a.card_quiet else {"card_medium":True} if a.card_medium else {"card_heavy":True} if a.card_heavy else {}))

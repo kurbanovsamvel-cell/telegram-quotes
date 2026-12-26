@@ -14,6 +14,11 @@ FOOTER_HOURLY_POLICY = "msk-day-night-balanced-30-footer-v3"
 HEAVY_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-48-footer-v4"
 MEDIUM_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-footer-v5"
 SHORT_FOOTER_HOURLY_POLICY = "msk-day-night-balanced-36-short-footer-v6"
+QUIET_HOURLY_POLICY = "msk-day-quiet-balanced-8-short-footer-v7"
+QUIET_CARD_COUNT = 8
+QUIET_PLAIN_COUNT = 12
+QUIET_START_DAY = "2026-12-27"
+QUIET_HOURS = list(range(8,23))
 MEDIUM_CARD_COUNT = 36
 MEDIUM_PLAIN_COUNT = 24
 MEDIUM_START_DAY = "2026-12-26"
@@ -42,15 +47,15 @@ def profile_defaults():
 
 
 def day_night_policy(profile):
-    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (HOURLY_POLICY, BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
 
 
 def balanced_policy(profile):
-    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (BALANCED_HOURLY_POLICY, FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
 
 
 def footer_policy(profile):
-    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
+    return profile.get("hourly_policy") in (FOOTER_HOURLY_POLICY, HEAVY_FOOTER_HOURLY_POLICY, MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
 
 
 def heavy_policy(profile):
@@ -61,16 +66,35 @@ def medium_policy(profile):
     return profile.get("hourly_policy") in (MEDIUM_FOOTER_HOURLY_POLICY, SHORT_FOOTER_HOURLY_POLICY)
 
 
+def quiet_policy(profile):
+    return profile.get("hourly_policy")==QUIET_HOURLY_POLICY
+
+def live_quiet(at):
+    """Night silence begins 26 Dec 23 Moscow time, independent of stored plan."""
+    local=at.astimezone(MSK)
+    day=local.date().isoformat()
+    return (day=="2026-12-26" and local.hour==23) or (day>=QUIET_START_DAY and local.hour not in QUIET_HOURS)
+
+def live_quiet_reservation(at):
+    """Practical pre-CAS margin ahead of the strict 120s send cutoff.
+
+    Multiple bounded GitHub requests do not have a combined deadline;
+    a very slow CAS still fails closed before transport.
+    """
+    local=at.astimezone(MSK)
+    return live_quiet(at) or (local.date().isoformat()>="2026-12-26"
+                              and local.hour==22 and local.minute>=55)
+
 def short_footer_policy(profile):
-    return profile.get("hourly_policy")==SHORT_FOOTER_HOURLY_POLICY
+    return profile.get("hourly_policy") in (SHORT_FOOTER_HOURLY_POLICY, QUIET_HOURLY_POLICY)
 
 
 def balanced_cards(profile):
-    return MEDIUM_CARD_COUNT if medium_policy(profile) else HEAVY_CARD_COUNT if heavy_policy(profile) else BALANCED_CARD_COUNT
+    return QUIET_CARD_COUNT if quiet_policy(profile) else MEDIUM_CARD_COUNT if medium_policy(profile) else HEAVY_CARD_COUNT if heavy_policy(profile) else BALANCED_CARD_COUNT
 
 
 def balanced_plain(profile):
-    return MEDIUM_PLAIN_COUNT if medium_policy(profile) else HEAVY_PLAIN_COUNT if heavy_policy(profile) else BALANCED_PLAIN_COUNT
+    return QUIET_PLAIN_COUNT if quiet_policy(profile) else MEDIUM_PLAIN_COUNT if medium_policy(profile) else HEAVY_PLAIN_COUNT if heavy_policy(profile) else BALANCED_PLAIN_COUNT
 
 
 def footer_flags(profile, seed, count):
@@ -113,12 +137,12 @@ def validate_profile(profile):
         raise ScheduleError("footer carry requires its versioned policy")
     modern = "hourly_policy" in profile
     if modern and (not day_night_policy(profile) or
-                   profile["min_per_hour"] != 1 or profile["max_per_hour"] != 4 or
-                   profile["daily_limit"] != OWNER_DAILY_LIMIT or
+                   profile["min_per_hour"] != 1 or profile["max_per_hour"] != (2 if quiet_policy(profile) else 4) or
+                   profile["daily_limit"] != (20 if quiet_policy(profile) else OWNER_DAILY_LIMIT) or
                    profile["planned_interval_seconds"] != 720 or profile["min_interval_seconds"] != 720):
         raise ScheduleError("invalid day/night policy")
     balanced = balanced_policy(profile)
-    if balanced and (profile["allowed_hours"] != list(range(24)) or
+    if balanced and (profile["allowed_hours"] != (QUIET_HOURS if quiet_policy(profile) else list(range(24))) or
                      profile["allowed_weekdays"] != list(range(7)) or
                      profile["max_branded_cards_per_day"] != balanced_cards(profile) or
                      profile["max_branded_videos_per_day"] != 0 or profile["cta_percent"] != 0):
@@ -152,6 +176,8 @@ def validate_new_profile(profile):
 
 
 def hourly_bounds(profile, hour):
+    if quiet_policy(profile):
+        return (1,2) if hour in QUIET_HOURS else (0,0)
     if day_night_policy(profile):
         return (2, 4) if 8 <= hour < 23 else (1, 2)
     return profile["min_per_hour"], profile["max_per_hour"]

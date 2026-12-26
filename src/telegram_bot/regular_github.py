@@ -168,11 +168,12 @@ def validate_approval(a):
     if a["format"]==1:
         require(set(a)==common and a["text_only"] is True)
     else:
-        require(a["format"] in (2,3,4,5) and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
+        require(a["format"] in (2,3,4,5,6) and set(a)==common|{"variants_sha256"} and a["text_only"] is False)
         cp.state._sha(a["variants_sha256"],cp.state.HEX64)
     cp._date(a["day"]);cp.state._sha(a["csv_sha256"],cp.state.HEX64)
     require(a["format"]!=4 or a["day"]>=cp.rules.HEAVY_START_DAY)
     require(a["format"]!=5 or a["day"]>=cp.rules.MEDIUM_START_DAY)
+    require(a["format"]!=6 or a["day"]>=cp.rules.QUIET_START_DAY)
 
 def _bundle_at(files,oid,day,root):
     raw=files.blob(oid,CSV)
@@ -182,7 +183,7 @@ def _bundle_at(files,oid,day,root):
     if approval["format"]==1:
         bundle=rt.ApprovedTextBundle(day,oid,approval["csv_sha256"],raw)
     else:
-        kind={2:media.ApprovedMediaBundle,3:media.ApprovedCardBundle,4:media.ApprovedCardHeavyBundle,5:media.ApprovedCardMediumBundle}[approval["format"]]
+        kind={2:media.ApprovedMediaBundle,3:media.ApprovedCardBundle,4:media.ApprovedCardHeavyBundle,5:media.ApprovedCardMediumBundle,6:media.ApprovedCardQuietBundle}[approval["format"]]
         bundle=kind(day,oid,approval["csv_sha256"],raw,
             approval["variants_sha256"],files.blob(oid,media.VARIANTS))
         bundle.variants(root)
@@ -317,12 +318,12 @@ def make_approval(bundle,root,*,owner_approved):
     a={"format":1,"day":bundle.day,"csv_sha256":bundle.sha256,"approved":True,"text_only":True}
     if isinstance(bundle,media.ApprovedMediaBundle):
         bundle.variants(root)
-        a.update(format=5 if isinstance(bundle,media.ApprovedCardMediumBundle) else 4 if isinstance(bundle,media.ApprovedCardHeavyBundle) else 3 if isinstance(bundle,media.ApprovedCardBundle) else 2,
+        a.update(format=6 if isinstance(bundle,media.ApprovedCardQuietBundle) else 5 if isinstance(bundle,media.ApprovedCardMediumBundle) else 4 if isinstance(bundle,media.ApprovedCardHeavyBundle) else 3 if isinstance(bundle,media.ApprovedCardBundle) else 2,
                  text_only=False,variants_sha256=bundle.variants_sha256)
     validate_approval(a)
     return journal._encode(a)
 
-def day_tick(store,bundle,root,*,clock,client,run_id):
+def day_tick(store,bundle,root,*,clock,client,run_id,live_quiet=False):
     """Single scheduler tick with pinned bytes; injected client, no auto plan.
     Production caller still needs explicit release/auth/ruleset and time gates.
     """
@@ -342,7 +343,7 @@ def day_tick(store,bundle,root,*,clock,client,run_id):
              and rt.rules.parse_at(s["planned_at"])+timedelta(seconds=s["profile"]["max_lateness_seconds"])>=now}
         require(callable(store.files.media_reader))
         bundle.materialize(root,store.files.media_reader,ids=ids)
-    return rt.scheduler.Scheduler(store=store,client=client,clock=clock).tick(
+    return rt.scheduler.Scheduler(store=store,client=client,clock=clock,live_quiet=live_quiet).tick(
         catalog,variants,root,content_commit=bundle.commit,run_id=run_id,expire_limit=3)
 
 class RegularGraphQLExecutor:

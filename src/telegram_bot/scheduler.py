@@ -220,6 +220,8 @@ def _balanced_hour_slots(current, profile, at, rng, remaining):
                       all(abs(d-f) >= timedelta(seconds=720) for f in fixed)]
         maximum = min(len(candidates), max(0, hi-known))
         minimum = min(maximum, max(0, lo-known))
+        if rules.quiet_policy(profile) and minimum<max(0,lo-known):
+            raise ScheduleError("quiet day needs every daytime hour; HOLD")
         rng.shuffle(candidates)
         groups.append([minimum, maximum, rng.randint(minimum,maximum), candidates])
     if not sum(g[0] for g in groups) <= remaining <= sum(g[1] for g in groups):
@@ -239,7 +241,7 @@ def _balanced_posts(posts, variants, due, rng, profile=None):
     profile=profile or {}
     card_count=rules.balanced_cards(profile)
     plain_per=rules.balanced_plain(profile)//2
-    if len(due) != rules.OWNER_DAILY_LIMIT:
+    if len(due) != profile.get("daily_limit",rules.OWNER_DAILY_LIMIT):
         raise ScheduleError("balanced daily slot target cannot be met; HOLD")
     by_id = {p["id"]:p for p in posts}
     if (len(variants) != card_count
@@ -363,8 +365,9 @@ class Scheduler:
 
     No CLI, cron, network implementation, live enable switch or active config.
     """
-    def __init__(self, *, store, client, clock):
+    def __init__(self, *, store, client, clock,live_quiet=False):
         self._store, self._client, self._clock = store, client, clock
+        self._live_quiet=live_quiet
 
     def _read(self):
         return _verified(self._store.read())
@@ -400,6 +403,8 @@ class Scheduler:
             if snapshot.state["schema_version"] != state.SCHEDULE_SCHEMA_VERSION:
                 raise ScheduleError("explicit state upgrade required")
             current = snapshot.state
+            if self._live_quiet and rules.live_quiet(now):
+                return TickResult("idle")
             if system_failure_blocked(current) or any(s["status"] in {"reserved", "unknown"}
                                                       for s in current["plan_slots"]):
                 return TickResult("blocked")
@@ -435,9 +440,11 @@ class Scheduler:
                 rules.reservation_allowed(snapshot.state, newest, now)
             except ScheduleError:
                 return TickResult("deferred")
+            if self._live_quiet and rules.live_quiet_reservation(_utc(self._clock())):
+                return TickResult("deferred")
             effective = _verify_assignment(newest, catalog, variants, repo_root, content_commit)
             a = newest["assignment"]
-            service = PublisherService(store=self._store, client=self._client, clock=self._clock)
+            service = PublisherService(store=self._store, client=self._client, clock=self._clock,live_quiet=self._live_quiet)
             outcome = service.send_once(effective, repo_root, slot_id=newest["slot_id"],
                                         attempt_id=str(uuid4()), post_id=a["post_id"],
                                         content_commit=a["content_commit"], run_id=run_id,

@@ -2,7 +2,7 @@
 from datetime import datetime, timedelta, timezone
 import os
 import time
-from . import live_regular
+from . import live_regular, schedule_rules as rules
 
 
 def hour_key(at):
@@ -13,6 +13,8 @@ def session(*, clock, sleep, tick, expected_hour=None):
     start = clock().astimezone(timezone.utc)
     if expected_hour is not None and expected_hour != hour_key(start):
         return 2, None
+    if rules.live_quiet(start):
+        return 0,None
     end = start.replace(minute=0,second=0,microsecond=0) + timedelta(hours=1)
     # No more than 12 scheduled ticks. Stop immediately on any HOLD or missing approved pack.
     for _ in range(12):
@@ -34,7 +36,7 @@ def session(*, clock, sleep, tick, expected_hour=None):
     # If runner was suspended for more than one hour, fail closed, do not catch up.
     if hour_key(clock()) != hour_key(end):
         return 2, None
-    return 0, hour_key(end)
+    return 0, None if rules.live_quiet(end) else hour_key(end)
 
 
 def main():
